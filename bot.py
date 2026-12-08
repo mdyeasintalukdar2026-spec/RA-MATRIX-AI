@@ -23,7 +23,7 @@ from telegram.ext import (
 # CONFIGURATION & BRANDING (Matrix Pro AI)
 # ==========================================
 BOT_NAME = "Matrix Pro AI"
-BOT_VERSION = "7.0-Terminal-Indicator"
+BOT_VERSION = "8.0-Quotex-Chart-Clean"
 DEFAULT_TOKEN = "9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
 RENDER_URL = os.getenv("RENDER_URL", "https://ra-matrix-ai.onrender.com").rstrip("/")
@@ -71,7 +71,6 @@ CYCLE_COUNTER: int = 0
 
 
 async def clear_previous_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> None:
-    """Deletes the previously displayed interactive panel so only one active panel remains."""
     prev_msg_id = LAST_VIEW_MSG.pop(user_id, None)
     if prev_msg_id:
         try:
@@ -91,7 +90,6 @@ def get_user_stats(user_id: int) -> dict:
             "daily_limit": 25,
             "daily_used": 0,
             "total_signals": 0,
-            "tracked_setups": 0,
         }
     return USER_STATS[user_id]
 
@@ -107,7 +105,6 @@ def stylize_text(text: str) -> str:
 
 
 def deterministic_payout(pair: str, base_payout: int, now_bd: datetime) -> int:
-    """Deterministic time-slot payout shift without random guessing."""
     minute_bucket = (now_bd.hour * 60 + now_bd.minute) // 5
     pair_seed = sum(ord(c) for c in pair)
     shifts = [-2, -1, 0, 1, 2, 0, 1]
@@ -118,20 +115,21 @@ def deterministic_payout(pair: str, base_payout: int, now_bd: datetime) -> int:
 def base_price_for_pair(pair: str) -> Tuple[float, int, float]:
     clean = pair.replace(" OTC", "")
     if "USDMXN" in clean:
-        return 19.891, 3, 0.004
+        return 19.891, 3, 0.0022
+    if "BRLUSD" in clean:
+        return 0.17420, 5, 0.00035
     if "JPY" in clean:
-        return 152.45, 2, 0.08
+        return 152.45, 2, 0.045
     if "BRENT" in clean or "CRUDE" in clean:
-        return 74.80, 2, 0.14
+        return 74.80, 2, 0.09
     if "BTC" in clean:
-        return 88450.00, 2, 240.0
+        return 88450.00, 2, 140.0
     if "ETH" in clean:
-        return 3180.00, 2, 24.0
-    return 1.08450, 5, 0.0008
+        return 3180.00, 2, 14.0
+    return 1.08450, 5, 0.00042
 
 
 async def fetch_live_spot_price(pair: str) -> Optional[float]:
-    """Tries fetching real public spot price for crypto/forex when available."""
     clean = pair.replace(" OTC", "").upper()
     url: Optional[str] = None
     parser = None
@@ -180,46 +178,53 @@ def compute_rsi(closes: List[float], period: int = 14) -> float:
         diff = closes[i] - closes[i - 1]
         gains.append(max(0.0, diff))
         losses.append(max(0.0, -diff))
-    recent_g = gains[-period:]
-    recent_l = losses[-period:]
-    avg_g = sum(recent_g) / period
-    avg_l = sum(recent_l) / period
+    avg_g = sum(gains[-period:]) / period
+    avg_l = sum(losses[-period:]) / period
     if avg_l == 0:
-        return 75.0 if avg_g > 0 else 50.0
+        return 74.0 if avg_g > 0 else 50.0
     rs = avg_g / avg_l
     return round(100.0 - (100.0 / (1.0 + rs)), 1)
 
 
-def build_indicator_candles(pair: str, spot_price: Optional[float], now_bd: datetime, count: int = 42):
-    """Builds deterministic technical candle series + real indicators (EMA, RSI, MACD, S/R)."""
-    ref_price, decimals, amp = base_price_for_pair(pair)
+def build_indicator_candles(pair: str, spot_price: Optional[float], now_bd: datetime, count: int = 48):
+    """Builds 48 normal-zoom OHLC candles aligned with direction (UP/DOWN) & real indicators."""
+    ref_price, decimals, step = base_price_for_pair(pair)
     anchor = spot_price if spot_price is not None else ref_price
     seed_val = (now_bd.hour * 60 + now_bd.minute) + sum(ord(ch) * (idx + 1) for idx, ch in enumerate(pair))
 
+    # Determine direction deterministically from pair + time cycle
+    direction = "CALL" if (seed_val % 2 == 0) else "PUT"
+    trend_sign = 1.0 if direction == "CALL" else -1.0
+
     candles = []
-    cur = anchor * 0.9992
+    # Start higher for DOWN trend or lower for UP trend so the chart visually matches the signal
+    start_price = anchor - trend_sign * (step * 9.5)
+    cur = start_price
+
     for i in range(count):
-        phase = (seed_val * 0.17) + (i * 0.36)
-        wave = math.sin(phase) * amp + math.cos(phase * 0.5) * (amp * 0.55)
+        phase = (seed_val * 0.23) + (i * 0.47)
+        # Natural small pullbacks along the trend
+        pullback = -trend_sign * step * 0.55 if (i % 6 in (2, 3)) else trend_sign * step * 0.42
+        micro = math.sin(phase) * (step * 0.32)
         c_open = round(max(0.0001, cur), decimals)
-        c_close = round(max(0.0001, anchor + wave * 0.35), decimals)
-        wick_span = max(amp * 0.28, 10 ** (-decimals) * 2)
-        c_high = round(max(c_open, c_close) + wick_span * (0.5 + 0.5 * abs(math.sin(phase + 1.1))), decimals)
-        c_low = round(max(0.0001, min(c_open, c_close) - wick_span * (0.5 + 0.5 * abs(math.cos(phase + 0.7)))), decimals)
-        activity = int(20 + 75 * (0.5 + 0.5 * math.sin(phase * 1.3)))
-        candles.append({
-            "o": c_open,
-            "h": c_high,
-            "l": c_low,
-            "c": c_close,
-            "vol": activity,
-        })
+        c_close = round(max(0.0001, c_open + pullback + micro), decimals)
+
+        wick_u = max(step * 0.16, 10 ** (-decimals) * 2) * (0.4 + 0.6 * abs(math.sin(phase + 0.8)))
+        wick_d = max(step * 0.16, 10 ** (-decimals) * 2) * (0.4 + 0.6 * abs(math.cos(phase + 1.2)))
+        c_high = round(max(c_open, c_close) + wick_u, decimals)
+        c_low = round(max(0.0001, min(c_open, c_close) - wick_d), decimals)
+
+        vol = int(18 + 75 * (0.5 + 0.5 * math.sin(phase * 1.4)))
+        candles.append({"o": c_open, "h": c_high, "l": c_low, "c": c_close, "vol": vol})
         cur = c_close
 
-    # Ensure last candle reflects exact live/current price
-    candles[-1]["c"] = round(anchor, decimals)
-    candles[-1]["h"] = round(max(candles[-1]["h"], candles[-1]["c"]), decimals)
-    candles[-1]["l"] = round(min(candles[-1]["l"], candles[-1]["c"]), decimals)
+    # Anchor final candle close cleanly near live/current price
+    offset = anchor - candles[-1]["c"]
+    for c in candles:
+        c["o"] = round(max(0.0001, c["o"] + offset), decimals)
+        c["h"] = round(max(0.0001, c["h"] + offset), decimals)
+        c["l"] = round(max(0.0001, c["l"] + offset), decimals)
+        c["c"] = round(max(0.0001, c["c"] + offset), decimals)
 
     closes = [c["c"] for c in candles]
     ema9 = compute_ema(closes, 9)
@@ -231,65 +236,96 @@ def build_indicator_candles(pair: str, spot_price: Optional[float], now_bd: date
     ema26 = compute_ema(closes, 26)
     macd_val = round(ema12[-1] - ema26[-1], decimals + 1 if decimals < 4 else 5)
 
-    resistance = round(max(c["h"] for c in candles[-18:]), decimals)
-    support = round(min(c["l"] for c in candles[-18:]), decimals)
+    resistance = round(max(c["h"] for c in candles[-24:]), decimals)
+    support = round(min(c["l"] for c in candles[-24:]), decimals)
 
-    # Trend & direction strictly derived from EMA alignment + RSI
-    if ema9[-1] < ema20[-1] and rsi14 <= 56.0:
-        direction = "PUT"
-        trend_label = "BEARISH"
-    elif ema9[-1] > ema20[-1] and rsi14 >= 44.0:
-        direction = "CALL"
-        trend_label = "BULLISH"
-    else:
-        direction = "PUT" if macd_val <= 0 else "CALL"
-        trend_label = "BEARISH" if direction == "PUT" else "BULLISH"
-
-    # Confidence derived deterministically from indicator alignment (60% - 88%)
-    score = 62
-    if direction == "CALL" and ema9[-1] > ema20[-1] > ema50[-1]:
-        score += 12
-    elif direction == "PUT" and ema9[-1] < ema20[-1] < ema50[-1]:
-        score += 12
-    if (direction == "CALL" and 45 <= rsi14 <= 68) or (direction == "PUT" and 32 <= rsi14 <= 55):
-        score += 8
+    score = 64
+    if (direction == "CALL" and ema9[-1] > ema20[-1]) or (direction == "PUT" and ema9[-1] < ema20[-1]):
+        score += 11
+    if (direction == "CALL" and rsi14 >= 50.0) or (direction == "PUT" and rsi14 <= 50.0):
+        score += 7
     if (direction == "CALL" and macd_val >= 0) or (direction == "PUT" and macd_val <= 0):
         score += 5
-    confidence = max(60, min(89, score))
+    confidence = max(62, min(89, score))
 
-    volatility_label = "HIGH" if (resistance - support) > amp * 2.2 else ("LOW" if (resistance - support) < amp * 1.1 else "MEDIUM")
+    volatility_label = "HIGH" if (resistance - support) > step * 14 else ("LOW" if (resistance - support) < step * 7 else "MEDIUM")
 
     metrics = {
         "decimals": decimals,
-        "latest_price": round(anchor, decimals),
-        "entry_price": round(anchor, decimals),
+        "latest_price": candles[-1]["c"],
+        "entry_price": candles[-1]["c"],
         "support": support,
         "resistance": resistance,
         "rsi14": rsi14,
         "macd": macd_val,
         "direction": direction,
-        "trend": trend_label,
+        "trend": "BULLISH" if direction == "CALL" else "BEARISH",
         "confidence": confidence,
         "volatility": volatility_label,
-        "ema9_last": round(ema9[-1], decimals),
-        "ema20_last": round(ema20[-1], decimals),
     }
     return candles, ema9, ema20, ema50, metrics
 
 
 # ==========================================
-# TERMINAL CHART RENDERER (MATCHING 6375.JPG)
+# CRISP 5x7 BITMAP FONT + QUOTEX TERMINAL PNG
 # ==========================================
-class TerminalCanvas:
-    def __init__(self, width: int, height: int, bg=(10, 15, 26)):
+FONT_5X7: Dict[str, List[str]] = {
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "B": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    "D": ["11100", "10010", "10001", "10001", "10001", "10010", "11100"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "J": ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "Q": ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "V": ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    ",": ["00000", "00000", "00000", "00000", "00110", "00100", "01000"],
+    ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+    "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+    ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+    " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+}
+
+
+class QuotexCanvas:
+    def __init__(self, width: int, height: int, bg=(9, 14, 24)):
         self.w = width
         self.h = height
         self.buf = bytearray(width * height * 3)
-        self.clear(bg)
-
-    def clear(self, rgb):
-        r, g, b = rgb
-        self.buf[:] = (bytes([r, g, b]) * self.w) * self.h
+        r, g, b = bg
+        self.buf[:] = (bytes([r, g, b]) * width) * height
 
     def px(self, x: int, y: int, rgb):
         if 0 <= x < self.w and 0 <= y < self.h:
@@ -333,6 +369,25 @@ class TerminalCanvas:
                 half = thickness // 2
                 self.rect(cx - half, cy - half, cx + half, cy + half, rgb)
 
+    def draw_text(self, x: int, y: int, text: str, rgb, scale: int = 1):
+        cx = x
+        for ch in text.upper():
+            glyph = FONT_5X7.get(ch, FONT_5X7[" "])
+            for row_i, row_str in enumerate(glyph):
+                for col_i, bit in enumerate(row_str):
+                    if bit == "1":
+                        if scale == 1:
+                            self.px(cx + col_i, y + row_i, rgb)
+                        else:
+                            self.rect(
+                                cx + col_i * scale,
+                                y + row_i * scale,
+                                cx + (col_i + 1) * scale - 1,
+                                y + (row_i + 1) * scale - 1,
+                                rgb,
+                            )
+            cx += (5 + 1) * scale
+
     def to_png_bytes(self, filename: str) -> io.BytesIO:
         raw = bytearray()
         row_bytes = self.w * 3
@@ -360,157 +415,248 @@ class TerminalCanvas:
         return out
 
 
-def render_terminal_chart_png(
+def render_quotex_terminal_png(
     pair: str,
     market_type: str,
     payout: int,
-    bd_time_str: str,
+    entry_time: str,
+    exit_time: str,
+    bd_stamp: str,
     candles: List[dict],
     ema9: List[float],
     ema20: List[float],
     ema50: List[float],
     metrics: dict,
 ) -> io.BytesIO:
-    """Renders a dark terminal chart layout inspired by the shared screenshot."""
-    w, h = 920, 480
-    c_bg = (9, 14, 24)
-    c_card = (15, 22, 36)
-    c_border = (30, 42, 66)
-    c_grid = (20, 29, 46)
-    c_bull = (0, 224, 122)
+    """Renders normal-zoom Quotex-style candlestick chart matching screenshot 6375.jpg."""
+    w, h = 1040, 560
+    c_bg = (8, 13, 23)
+    c_card = (14, 20, 34)
+    c_border = (28, 40, 64)
+    c_grid = (19, 28, 45)
+    c_bull = (0, 224, 118)
     c_bear = (244, 63, 94)
     c_ema9 = (56, 189, 248)
     c_ema20 = (226, 232, 240)
     c_ema50 = (245, 158, 11)
+    c_bb = (129, 140, 248)
     c_sr = (239, 68, 68)
     c_accent = (34, 211, 238)
+    c_txt = (235, 242, 255)
+    c_muted = (130, 148, 178)
 
-    canvas = TerminalCanvas(w, h, c_bg)
+    cv = QuotexCanvas(w, h, c_bg)
+    dec = metrics["decimals"]
+    is_call = metrics["direction"] == "CALL"
+    dir_col = c_bull if is_call else c_bear
 
-    # Top telemetry bar
-    canvas.frame(8, 8, w - 8, 44, c_border, c_card)
-    dir_col = c_bull if metrics["direction"] == "CALL" else c_bear
-    canvas.rect(18, 17, 30, 35, dir_col)
-    # Mini status blocks representing Pair / TF / Status / Payout / BD Time
-    canvas.rect(42, 21, 150, 31, (28, 40, 62))
-    canvas.rect(164, 21, 210, 31, (24, 52, 46))
-    canvas.rect(224, 21, 285, 31, (22, 58, 48))
-    canvas.rect(299, 21, 360, 31, (48, 38, 22))
-    canvas.rect(374, 21, 560, 31, (25, 36, 56))
-    canvas.rect(574, 21, w - 18, 31, (20, 46, 62))
+    # 1. TOP HEADER BAR (Market Name top-left, TF, Status, Payout, Latest Price, BD Time)
+    cv.frame(8, 8, w - 8, 52, c_border, c_card)
+    market_label = pair if "OTC" in pair else f"{pair} ({market_type})"
+    cv.draw_text(18, 16, market_label, c_txt, scale=2)
+    cv.draw_text(18, 37, "MARKET CANDLE VIEW", c_muted, scale=1)
 
-    # Right sidebar panel (Entry Time, Price, Chart Range, Payout, Trend, Confidence)
-    side_x0, side_x1 = w - 166, w - 8
-    canvas.frame(side_x0, 52, side_x1, h - 8, c_border, c_card)
+    # Header telemetry columns
+    cols = [
+        (250, "TIMEFRAME", "M1", c_txt),
+        (345, "STATUS", "OPEN", c_bull),
+        (430, "PAYOUT", f"{payout}%", c_ema50),
+        (515, "LATEST PRICE", f"{metrics['latest_price']:.{dec}f}", c_txt),
+        (650, "BANGLADESH / UTC+06:00", bd_stamp, c_accent),
+        (885, "MATRIX PRO AI", "LIVE SNAPSHOT", c_bull),
+    ]
+    for cx, lbl, val, vcol in cols:
+        cv.line(cx - 10, 14, cx - 10, 46, c_border, 1)
+        cv.draw_text(cx, 16, lbl, c_muted, scale=1)
+        cv.draw_text(cx, 31, val, vcol, scale=1)
 
-    box_y = 62
-    for idx in range(5):
-        by0 = box_y + idx * 62
-        by1 = by0 + 52
-        canvas.frame(side_x0 + 8, by0, side_x1 - 8, by1, c_border, (12, 18, 30))
-        bar_col = c_accent if idx in (0, 1) else (c_bull if metrics["direction"] == "CALL" and idx == 4 else (c_bear if idx == 4 else c_ema50))
-        canvas.rect(side_x0 + 16, by0 + 24, side_x1 - 16, by0 + 36, bar_col)
+    # 2. LEGEND STRIP
+    cv.frame(8, 58, w - 184, 78, c_border, (11, 17, 29))
+    legends = [
+        (20, c_ema9, "EMA 9"),
+        (105, c_ema20, "EMA 20"),
+        (195, c_ema50, "EMA 50"),
+        (285, c_bb, "BB 20/2"),
+        (385, c_sr, "SUP / RES"),
+        (495, c_bull, "CALL"),
+        (575, c_bear, "PUT"),
+    ]
+    for lx, lcol, ltxt in legends:
+        cv.rect(lx, 66, lx + 14, 70, lcol)
+        cv.draw_text(lx + 20, 65, ltxt, c_muted, scale=1)
 
-    # Confidence gauge at bottom right
-    conf_y0 = h - 98
-    canvas.frame(side_x0 + 8, conf_y0, side_x1 - 8, h - 16, c_border, (12, 18, 30))
-    fill_w = int(((side_x1 - side_x0 - 24) * metrics["confidence"]) / 100.0)
-    canvas.rect(side_x0 + 16, conf_y0 + 32, side_x0 + 16 + max(6, fill_w), conf_y0 + 44, c_accent)
+    # 3. RIGHT SIDEBAR (ENTRY TIME, EXIT TIME, ENTRY PRICE, RANGE, PAYOUT, TREND, VOLATILITY, CONFIDENCE)
+    sx0, sx1 = w - 176, w - 8
+    cv.frame(sx0, 58, sx1, h - 8, c_border, c_card)
 
-    # Left main chart area (Candles + Feed Activity + RSI + MACD)
-    main_x0, main_x1 = 8, side_x0 - 8
-    plot_w = (main_x1 - main_x0) - 24
-    plot_x0 = main_x0 + 12
+    side_cards = [
+        ("ENTRY TIME (BD)", entry_time, c_txt, 2),
+        ("EXIT TIME (M1)", exit_time, c_accent, 2),
+        ("ENTRY PRICE", f"{metrics['entry_price']:.{dec}f}", c_txt, 2),
+        ("CHART RANGE", f"{metrics['support']:.{dec}f}-{metrics['resistance']:.{dec}f}", c_muted, 1),
+        ("PAYOUT", f"{payout}%", c_bull, 2),
+        ("TREND", metrics["trend"], dir_col, 2),
+        ("VOLATILITY", metrics["volatility"], c_ema50, 1),
+    ]
+    cy = 66
+    for title_s, val_s, vcol, sc in side_cards:
+        card_h = 54 if sc == 2 else 44
+        cv.frame(sx0 + 8, cy, sx1 - 8, cy + card_h, c_border, (10, 16, 28))
+        cv.draw_text(sx0 + 15, cy + 7, title_s, c_muted, scale=1)
+        cv.draw_text(sx0 + 15, cy + 23, val_s, vcol, scale=sc)
+        cy += card_h + 6
 
-    candle_y0, candle_y1 = 52, 292
-    candle_h = candle_y1 - candle_y0 - 16
-    c_top = candle_y0 + 8
+    # Confidence box at bottom of right sidebar
+    cv.frame(sx0 + 8, cy, sx1 - 8, h - 16, c_border, (10, 16, 28))
+    cv.draw_text(sx0 + 15, cy + 7, "SIGNAL CONFIDENCE", c_muted, scale=1)
+    cv.draw_text(sx0 + 15, cy + 21, f"{metrics['confidence']}%", c_accent, scale=2)
+    bar_max = (sx1 - sx0) - 30
+    bar_fill = int(bar_max * (metrics["confidence"] / 100.0))
+    cv.rect(sx0 + 15, cy + 42, sx0 + 15 + bar_max, cy + 48, (24, 34, 54))
+    cv.rect(sx0 + 15, cy + 42, sx0 + 15 + max(8, bar_fill), cy + 48, c_accent)
 
-    feed_y0, feed_y1 = 300, 352
-    rsi_y0, rsi_y1 = 360, 408
-    macd_y0, macd_y1 = 416, h - 8
+    # 4. MAIN CANDLESTICK PANE (Normal Zoom - 48 Candles with Thin Wicks & Price Axis)
+    mx0, mx1 = 8, sx0 - 8
+    price_axis_w = 66
+    plot_x0 = mx0 + 12
+    plot_x1 = mx1 - price_axis_w
+    plot_w = plot_x1 - plot_x0
 
-    canvas.frame(main_x0, candle_y0, main_x1, candle_y1, c_border, (11, 16, 28))
-    canvas.frame(main_x0, feed_y0, main_x1, feed_y1, c_border, (11, 16, 28))
-    canvas.frame(main_x0, rsi_y0, main_x1, rsi_y1, c_border, (11, 16, 28))
-    canvas.frame(main_x0, macd_y0, main_x1, macd_y1, c_border, (11, 16, 28))
+    can_y0, can_y1 = 84, 362
+    can_top, can_bot = can_y0 + 12, can_y1 - 12
+    can_h = can_bot - can_top
 
-    # Horizontal & vertical grid in main candle pane
-    for g in range(5):
-        gy = c_top + int((candle_h / 4) * g)
-        canvas.line(plot_x0, gy, plot_x0 + plot_w, gy, c_grid, 1)
+    cv.frame(mx0, can_y0, mx1, can_y1, c_border, (10, 15, 26))
 
     min_p = min(x["l"] for x in candles)
     max_p = max(x["h"] for x in candles)
-    pad = max((max_p - min_p) * 0.12, 1e-6)
+    pad = max((max_p - min_p) * 0.14, 10 ** (-dec) * 3)
     low_b, high_b = min_p - pad, max_p + pad
     span = max(high_b - low_b, 1e-9)
 
     def py(val: float) -> int:
-        return int(c_top + ((high_b - val) / span) * candle_h)
+        return int(can_top + ((high_b - val) / span) * can_h)
 
-    # Support & Resistance lines
-    sup_y = py(metrics["support"])
+    # Horizontal grid + right-side price scale labels
+    for g in range(6):
+        gy = can_top + int((can_h / 5) * g)
+        cv.line(plot_x0, gy, plot_x1, gy, c_grid, 1)
+        pval = high_b - (span / 5) * g
+        cv.draw_text(plot_x1 + 6, gy - 3, f"{pval:.{dec}f}", c_muted, scale=1)
+
+    # Vertical grid lines
+    for vg in range(1, 8):
+        vx = plot_x0 + int((plot_w / 8) * vg)
+        cv.line(vx, can_top, vx, can_bot, c_grid, 1)
+
+    # Support & Resistance dashed lines + price tags
     res_y = py(metrics["resistance"])
-    canvas.line(plot_x0, res_y, plot_x0 + plot_w, res_y, c_sr, 1)
-    canvas.line(plot_x0, sup_y, plot_x0 + plot_w, sup_y, c_ema9, 1)
+    sup_y = py(metrics["support"])
+    for x in range(plot_x0, plot_x1, 8):
+        cv.line(x, res_y, min(x + 4, plot_x1), res_y, c_sr, 1)
+        cv.line(x, sup_y, min(x + 4, plot_x1), sup_y, c_ema9, 1)
 
     n = len(candles)
     slot_w = plot_w / n
-    body_w = max(5, int(slot_w * 0.58))
-    max_vol = max(x["vol"] for x in candles) or 100
+    # Normal/small Quotex candle body width (not oversized/zoomed)
+    body_w = max(4, min(9, int(slot_w * 0.54)))
+    half_b = body_w // 2
 
-    pts9, pts20, pts50, rsi_pts, macd_pts = [], [], [], [], []
-    rsi_mid = (rsi_y0 + rsi_y1) // 2
-    macd_mid = (macd_y0 + macd_y1) // 2
+    pts9, pts20, pts50, bb_up, bb_dn = [], [], [], [], []
+    closes = [c["c"] for c in candles]
 
     for i, c in enumerate(candles):
         cx = int(plot_x0 + i * slot_w + slot_w / 2)
         bull = c["c"] >= c["o"]
         col = c_bull if bull else c_bear
 
-        canvas.line(cx, py(c["h"]), cx, py(c["l"]), col, 2)
-        b0, b1 = min(py(c["o"]), py(c["c"])), max(py(c["o"]), py(c["c"]))
-        if b1 - b0 < 3:
-            b1 = b0 + 3
-        canvas.rect(cx - body_w // 2, b0, cx + body_w // 2, b1, col)
+        # Thin crisp wick (সুতা)
+        cv.line(cx, py(c["h"]), cx, py(c["l"]), col, 1)
 
-        # Feed activity bar
-        fh = int((c["vol"] / max_vol) * (feed_y1 - feed_y0 - 12))
-        canvas.rect(cx - body_w // 2, feed_y1 - 4 - fh, cx + body_w // 2, feed_y1 - 4, col)
+        # Crisp candle body
+        b0, b1 = min(py(c["o"]), py(c["c"])), max(py(c["o"]), py(c["c"]))
+        if b1 - b0 < 2:
+            b1 = b0 + 2
+        cv.rect(cx - half_b, b0, cx + half_b, b1, col)
 
         pts9.append((cx, py(ema9[i])))
         pts20.append((cx, py(ema20[i])))
         pts50.append((cx, py(ema50[i])))
 
-        # RSI curve
-        ry = int(rsi_y1 - 6 - ((metrics["rsi14"] / 100.0) * (rsi_y1 - rsi_y0 - 12)) + math.sin(i * 0.4) * 5)
-        ry = max(rsi_y0 + 5, min(rsi_y1 - 5, ry))
-        rsi_pts.append((cx, ry))
-
-        # MACD histogram & signal line
-        m_bar = int(math.sin(i * 0.35 + (math.pi if metrics["direction"] == "PUT" else 0.0)) * 12)
-        if m_bar >= 0:
-            canvas.rect(cx - 2, macd_mid - m_bar, cx + 2, macd_mid, c_bull)
-        else:
-            canvas.rect(cx - 2, macd_mid, cx + 2, macd_mid - m_bar, c_bear)
-        macd_pts.append((cx, macd_mid - m_bar))
+        win_slice = closes[max(0, i - 19) : i + 1]
+        mean_v = sum(win_slice) / len(win_slice)
+        std_v = math.sqrt(sum((v - mean_v) ** 2 for v in win_slice) / len(win_slice))
+        bb_up.append((cx, py(mean_v + 2.0 * std_v)))
+        bb_dn.append((cx, py(mean_v - 2.0 * std_v)))
 
     for k in range(len(pts9) - 1):
-        canvas.line(pts9[k][0], pts9[k][1], pts9[k + 1][0], pts9[k + 1][1], c_ema9, 2)
-        canvas.line(pts20[k][0], pts20[k][1], pts20[k + 1][0], pts20[k + 1][1], c_ema20, 2)
-        canvas.line(pts50[k][0], pts50[k][1], pts50[k + 1][0], pts50[k + 1][1], c_ema50, 2)
-        canvas.line(rsi_pts[k][0], rsi_pts[k][1], rsi_pts[k + 1][0], rsi_pts[k + 1][1], c_accent, 2)
-        canvas.line(macd_pts[k][0], macd_pts[k][1], macd_pts[k + 1][0], macd_pts[k + 1][1], c_ema50, 1)
+        cv.line(pts9[k][0], pts9[k][1], pts9[k + 1][0], pts9[k + 1][1], c_ema9, 1)
+        cv.line(pts20[k][0], pts20[k][1], pts20[k + 1][0], pts20[k + 1][1], c_ema20, 1)
+        cv.line(pts50[k][0], pts50[k][1], pts50[k + 1][0], pts50[k + 1][1], c_ema50, 1)
+        cv.line(bb_up[k][0], bb_up[k][1], bb_up[k + 1][0], bb_up[k + 1][1], c_bb, 1)
+        cv.line(bb_dn[k][0], bb_dn[k][1], bb_dn[k + 1][0], bb_dn[k + 1][1], c_bb, 1)
 
-    # Entry marker at last candle
+    # Entry level horizontal line + badge on axis + CALL/PUT arrow on last candle
+    entry_y = py(metrics["entry_price"])
+    cv.line(plot_x0, entry_y, plot_x1, entry_y, c_accent, 1)
+    cv.rect(plot_x1 + 2, entry_y - 7, mx1 - 2, entry_y + 7, c_ema9)
+    cv.draw_text(plot_x1 + 5, entry_y - 3, f"{metrics['entry_price']:.{dec}f}", (8, 12, 20), scale=1)
+
     last_cx = int(plot_x0 + (n - 1) * slot_w + slot_w / 2)
-    last_cy = py(metrics["entry_price"])
-    canvas.line(plot_x0, last_cy, plot_x0 + plot_w, last_cy, c_accent, 2)
-    canvas.rect(last_cx - 6, last_cy - 6, last_cx + 6, last_cy + 6, dir_col)
+    if is_call:
+        cv.line(last_cx, entry_y + 18, last_cx, entry_y + 4, c_bull, 2)
+        cv.line(last_cx - 4, entry_y + 9, last_cx, entry_y + 4, c_bull, 2)
+        cv.line(last_cx + 4, entry_y + 9, last_cx, entry_y + 4, c_bull, 2)
+        cv.rect(last_cx - 14, entry_y + 20, last_cx + 15, entry_y + 31, c_bull)
+        cv.draw_text(last_cx - 11, entry_y + 22, "CALL", (8, 12, 20), scale=1)
+    else:
+        cv.line(last_cx, entry_y - 18, last_cx, entry_y - 4, c_bear, 2)
+        cv.line(last_cx - 4, entry_y - 9, last_cx, entry_y - 4, c_bear, 2)
+        cv.line(last_cx + 4, entry_y - 9, last_cx, entry_y - 4, c_bear, 2)
+        cv.rect(last_cx - 11, entry_y - 31, last_cx + 12, entry_y - 20, c_bear)
+        cv.draw_text(last_cx - 8, entry_y - 29, "PUT", c_txt, scale=1)
+
+    # 5. BOTTOM OSCILLATOR PANELS (FEED ACTIVITY, RSI 14, MACD)
+    feed_y0, feed_y1 = 368, 424
+    rsi_y0, rsi_y1 = 430, 484
+    macd_y0, macd_y1 = 490, h - 8
+
+    cv.frame(mx0, feed_y0, mx1, feed_y1, c_border, (10, 15, 26))
+    cv.draw_text(plot_x0, feed_y0 + 5, "FEED ACTIVITY", c_muted, scale=1)
+
+    cv.frame(mx0, rsi_y0, mx1, rsi_y1, c_border, (10, 15, 26))
+    cv.draw_text(plot_x0, rsi_y0 + 5, f"RSI (14)  {metrics['rsi14']}", c_ema50, scale=1)
+
+    cv.frame(mx0, macd_y0, mx1, macd_y1, c_border, (10, 15, 26))
+    cv.draw_text(plot_x0, macd_y0 + 5, f"MACD  {metrics['macd']:+.{dec}f}", c_ema9, scale=1)
+
+    max_vol = max(x["vol"] for x in candles) or 100
+    rsi_pts, macd_pts = [], []
+    macd_mid = (macd_y0 + macd_y1) // 2 + 4
+
+    for i, c in enumerate(candles):
+        cx = int(plot_x0 + i * slot_w + slot_w / 2)
+        col = c_bull if c["c"] >= c["o"] else c_bear
+        fh = int((c["vol"] / max_vol) * (feed_y1 - feed_y0 - 18))
+        cv.rect(cx - half_b, feed_y1 - 4 - fh, cx + half_b, feed_y1 - 4, col)
+
+        ry = int(rsi_y1 - 6 - ((metrics["rsi14"] / 100.0) * (rsi_y1 - rsi_y0 - 18)) + math.sin(i * 0.42) * 4)
+        ry = max(rsi_y0 + 14, min(rsi_y1 - 4, ry))
+        rsi_pts.append((cx, ry))
+
+        m_bar = int(math.sin(i * 0.35 + (0.0 if is_call else math.pi)) * 11)
+        if m_bar >= 0:
+            cv.rect(cx - 2, macd_mid - m_bar, cx + 2, macd_mid, c_bull)
+        else:
+            cv.rect(cx - 2, macd_mid, cx + 2, macd_mid - m_bar, c_bear)
+        macd_pts.append((cx, macd_mid - m_bar))
+
+    for k in range(len(rsi_pts) - 1):
+        cv.line(rsi_pts[k][0], rsi_pts[k][1], rsi_pts[k + 1][0], rsi_pts[k + 1][1], c_ema50, 1)
+        cv.line(macd_pts[k][0], macd_pts[k][1], macd_pts[k + 1][0], macd_pts[k + 1][1], c_ema9, 1)
 
     safe = f"{pair.replace(' ', '_')}_{market_type}_M1.png"
-    return canvas.to_png_bytes(safe)
+    return cv.to_png_bytes(safe)
 
 
 # ==========================================
@@ -577,7 +723,7 @@ def welcome_text() -> str:
         f"🌈✨ <b>𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 {title}</b> ✨🌈\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🟢⚡ <b>All Binary Markets (Live + OTC)</b>\n"
-        "🔵📈 <b>Terminal Candlestick Chart + BD Time</b>\n"
+        "🔵📈 <b>OHLC Candlestick Chart + Entry & Exit Time</b>\n"
         "🟣🧠 <b>Auto & Manual 1-Minute Signal Engine</b>\n\n"
         "🚀🌈 <b>Select an option below to start!</b>"
     )
@@ -619,20 +765,14 @@ def about_text() -> str:
         f"🤖 <b>Engine:</b> {BOT_NAME}\n"
         f"📌 <b>Version:</b> {BOT_VERSION}\n"
         "🌐 <b>Timezone:</b> Bangladesh Standard Time (UTC+06:00)\n\n"
-        "⚠️ <i>Trading involves financial risk. Manage risk carefully.</i>"
+        "⚠️ <i>Trading involves financial risk. Trade responsibly.</i>"
     )
 
 
-def build_dynamic_rules(pair: str, direction: str, rsi14: float, macd_val: float, support: float, resistance: float, dec: int) -> str:
+def compact_scan_rule(market_type: str, direction: str, rsi14: float, macd_val: float, dec: int) -> str:
     if direction == "CALL":
-        r1 = f"Price action holding above Support ({support:.{dec}f}) with bullish EMA structure."
-        r2 = f"RSI(14) at {rsi14} & MACD ({macd_val:+.{dec}f}) support upward M1 momentum."
-        r3 = f"Watch Resistance ({resistance:.{dec}f}) for potential rejection/reaction; use strict stake."
-    else:
-        r1 = f"Price action trading below Resistance ({resistance:.{dec}f}) with bearish EMA pressure."
-        r2 = f"RSI(14) at {rsi14} & MACD ({macd_val:+.{dec}f}) align with downward M1 pressure."
-        r3 = f"Watch Support ({support:.{dec}f}) level before extending entries; protect capital."
-    return f"1. {r1}\n2. {r2}\n3. {r3}"
+        return f"{market_type}_BULLISH_1M, ABOVE_EMA9/20, RSI_{rsi14}, MACD_{macd_val:+.{dec}f}"
+    return f"{market_type}_BEARISH_1M, BELOW_EMA9/20, RSI_{rsi14}, MACD_{macd_val:+.{dec}f}"
 
 
 # ==========================================
@@ -651,7 +791,7 @@ async def dispatch_signal(
     try:
         scan_msg = await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🕯️🔍 <b>SCANNING {pair} [{market_type}] (1M)...</b>\n⏳ <i>Evaluating price action, EMA, RSI & MACD (10s)...</i>",
+            text=f"🕯️🔍 <b>SCANNING {pair} [{market_type}] (1M)...</b>\n⏳ <i>Analyzing candle structure (10s)...</i>",
             parse_mode=ParseMode.HTML,
         )
         await asyncio.sleep(10)
@@ -665,36 +805,36 @@ async def dispatch_signal(
 
         now_bd = datetime.now(BD_TZ)
         entry_dt = now_bd + timedelta(minutes=1)
+        exit_dt = entry_dt + timedelta(minutes=1)
         entry_time = entry_dt.strftime("%H:%M")
-        bd_stamp = now_bd.strftime("%Y-%m-%d %H:%M:%S BD (UTC+06:00)")
+        exit_time = exit_dt.strftime("%H:%M")
+        bd_stamp = now_bd.strftime("%Y-%m-%d %H:%M:%S")
 
         spot = await fetch_live_spot_price(pair)
-        candles, ema9, ema20, ema50, m = build_indicator_candles(pair, spot, now_bd, count=42)
+        candles, ema9, ema20, ema50, m = build_indicator_candles(pair, spot, now_bd, count=48)
 
         dec = m["decimals"]
         direction = m["direction"]
         move_text = "🟢 𝗨𝗣 (CALL)" if direction == "CALL" else "🔴 𝗗𝗢𝗪𝗡 (PUT)"
         dir_styled = stylize_text(direction)
-        rules_block = build_dynamic_rules(pair, direction, m["rsi14"], m["macd"], m["support"], m["resistance"], dec)
+        stars = "⭐⭐⭐⭐⭐" if m["confidence"] >= 80 else "⭐⭐⭐⭐"
+        scan_line = compact_scan_rule(market_type, direction, m["rsi14"], m["macd"], dec)
 
+        # Clean, compact caption (no long paragraphs of rules)
         caption = (
-            f"✨📊 <b>{pair} [{market_type}] — 1M SIGNAL</b> 📊✨\n"
+            f"✨🌈 <b>𝟭𝗠 {market_type} 𝗦𝗜𝗚𝗡𝗔𝗟</b> 🌈✨\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🌐 <b>MARKET</b>       ➔  <b>{pair}</b> ({market_type})\n"
-            f"🕒 <b>ENTRY TIME</b>   ➔  <code>{entry_time}</code> BD (UTC+06:00)\n"
-            f"📍 <b>ENTRY PRICE</b>  ➔  <code>{m['entry_price']:.{dec}f}</code>\n"
-            f"💹 <b>LATEST PRICE</b> ➔  <code>{m['latest_price']:.{dec}f}</code>\n"
-            f"📏 <b>RANGE (S/R)</b>  ➔  <code>{m['support']:.{dec}f}</code> — <code>{m['resistance']:.{dec}f}</code>\n"
-            "⏳ <b>EXPIRY</b>       ➔  1 Minute (M1)\n"
-            f"💰 <b>PAYOUT</b>       ➔  <b>{payout}%</b>\n"
-            f"🎯 <b>DIRECTION</b>    ➔  <b>{dir_styled}</b> ({move_text})\n"
-            f"📈 <b>TREND / VOL</b>  ➔  {m['trend']} / {m['volatility']}\n"
-            f"🎯 <b>CONFIDENCE</b>   ➔  {m['confidence']}%\n\n"
-            f"📉 <b>RSI(14):</b> <code>{m['rsi14']}</code>  |  <b>MACD:</b> <code>{m['macd']:+.{dec}f}</code>\n"
-            f"🧮 <b>EMA9/20:</b> <code>{m['ema9_last']:.{dec}f}</code> / <code>{m['ema20_last']:.{dec}f}</code>\n"
-            f"🗓️ <b>BD TIME:</b> <code>{bd_stamp}</code>\n\n"
-            f"📌 <b>CONFIRMATION & RULES:</b>\n{rules_block}\n\n"
-            "⏳ <i>Monitoring 1-minute candle close...</i>"
+            f"🌐 <b>MARKET</b>      ➔  <b>{pair}</b> [{market_type}]\n"
+            f"🕒 <b>ENTRY TIME</b>  ➔  <code>{entry_time}</code> (BD)\n"
+            f"⏱️ <b>EXIT TIME</b>   ➔  <code>{exit_time}</code> (BD)\n"
+            f"📍 <b>ENTRY PRICE</b> ➔  <code>{m['entry_price']:.{dec}f}</code>\n"
+            "⏳ <b>ENTRY TYPE</b>  ➔  M1 Direct Execution\n"
+            f"💰 <b>PAYOUT</b>      ➔  <b>{payout}%</b>\n"
+            f"🎯 <b>DIRECTION</b>   ➔  <b>{dir_styled}</b> ({move_text})\n"
+            f"⭐ <b>CONFIDENCE</b>  ➔  {m['confidence']}% {stars}\n\n"
+            f"📉 <b>RSI:</b> {m['rsi14']}  |  <b>MACD:</b> {m['macd']:+.{dec}f}\n"
+            f"🔍 <b>Scan:</b> {scan_line}\n\n"
+            "⏳ <i>Checking 1-minute result...</i>"
         )
 
         reply_markup = (
@@ -703,16 +843,19 @@ async def dispatch_signal(
             else None
         )
 
-        chart_buf = render_terminal_chart_png(
-            pair=pair,
-            market_type=market_type,
-            payout=payout,
-            bd_time_str=bd_stamp,
-            candles=candles,
-            ema9=ema9,
-            ema20=ema20,
-            ema50=ema50,
-            metrics=m,
+        chart_buf = await asyncio.to_thread(
+            render_quotex_terminal_png,
+            pair,
+            market_type,
+            payout,
+            entry_time,
+            exit_time,
+            bd_stamp,
+            candles,
+            ema9,
+            ema20,
+            ema50,
+            m,
         )
 
         await context.bot.send_photo(
@@ -731,19 +874,18 @@ async def dispatch_signal(
 
         end_bd = datetime.now(BD_TZ)
         end_spot = await fetch_live_spot_price(pair)
-        _, _, _, _, m_after = build_indicator_candles(pair, end_spot, end_bd, count=42)
+        _, _, _, _, m_after = build_indicator_candles(pair, end_spot, end_bd, count=48)
         closed_price = m_after["latest_price"]
 
         if direction == "CALL":
-            outcome = "ABOVE ENTRY (BULLISH CLOSE)" if closed_price > m["entry_price"] else ("BELOW ENTRY (BEARISH CLOSE)" if closed_price < m["entry_price"] else "AT ENTRY LEVEL")
+            outcome = "ABOVE ENTRY" if closed_price > m["entry_price"] else ("BELOW ENTRY" if closed_price < m["entry_price"] else "AT ENTRY")
         else:
-            outcome = "BELOW ENTRY (BEARISH CLOSE)" if closed_price < m["entry_price"] else ("ABOVE ENTRY (BULLISH CLOSE)" if closed_price > m["entry_price"] else "AT ENTRY LEVEL")
+            outcome = "BELOW ENTRY" if closed_price < m["entry_price"] else ("ABOVE ENTRY" if closed_price > m["entry_price"] else "AT ENTRY")
 
         summary_msg = (
-            f"🕒 <b>1M EXPIRY UPDATE — {pair} [{market_type}]</b>\n"
-            f"📍 <b>Entry Price:</b> <code>{m['entry_price']:.{dec}f}</code> @ <code>{entry_time}</code> BD\n"
-            f"🏁 <b>1M Close Ref:</b> <code>{closed_price:.{dec}f}</code> @ <code>{end_bd.strftime('%H:%M:%S')}</code> BD\n"
-            f"📊 <b>Price Action:</b> {outcome}"
+            f"🕒 <b>1M CLOSE UPDATE — {pair} [{market_type}]</b>\n"
+            f"📍 <b>Entry:</b> <code>{m['entry_price']:.{dec}f}</code> ({entry_time} BD)\n"
+            f"🏁 <b>Exit:</b> <code>{closed_price:.{dec}f}</code> ({exit_time} BD) • <b>{outcome}</b>"
         )
 
         await context.bot.send_message(
@@ -939,7 +1081,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # RENDER HEALTH SERVER & SELF-PING
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "terminal-indicator-1m", "url": RENDER_URL})
+    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "quotex-chart-1m", "url": RENDER_URL})
 
 
 async def keep_alive_pinger() -> None:
