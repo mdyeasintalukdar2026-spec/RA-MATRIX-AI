@@ -1,15 +1,13 @@
 import asyncio
-import io
+import json
 import logging
 import os
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List
+from urllib.parse import quote
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
+import aiohttp
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -24,9 +22,10 @@ from telegram.ext import (
 # CONFIGURATION & BRANDING (Matrix Pro AI)
 # ==========================================
 BOT_NAME = "Matrix Pro AI"
-BOT_VERSION = "2.0"
+BOT_VERSION = "2.0-Lite"
 DEFAULT_TOKEN = "9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
+RENDER_URL = os.getenv("RENDER_URL", "https://ra-matrix-ai.onrender.com").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 BD_TZ = timezone(timedelta(hours=6))
 
@@ -36,7 +35,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Markets & Payouts (Inspired by video list)
 MARKETS: List[tuple[str, int]] = [
     ("BRLUSD", 94),
     ("AUDCAD", 93),
@@ -68,7 +66,6 @@ MARKETS: List[tuple[str, int]] = [
     ("GBPUSD OTC", 90),
 ]
 
-# Per-user state storage
 USER_STATS: Dict[int, dict] = {}
 AUTO_TASKS: Dict[int, asyncio.Task] = {}
 
@@ -89,110 +86,76 @@ def get_user_stats(user_id: int) -> dict:
 
 
 # ==========================================
-# DARK CANDLESTICK CHART GENERATOR
+# LIGHTWEIGHT DARK CHART URL GENERATOR
 # ==========================================
-def generate_dark_chart(pair: str, direction: str, rsi_val: float, macd_val: float) -> io.BytesIO:
-    """Generates a dark-themed candlestick + EMA + RSI/MACD chart image in memory."""
-    plt.style.use("dark_background")
-    fig = plt.figure(figsize=(9, 5.2), dpi=130, facecolor="#0b0f17")
-    gs = fig.add_gridspec(3, 1, height_ratios=[3.2, 1.0, 1.0], hspace=0.14)
+def build_dark_chart_url(pair: str, direction: str, rsi_val: float, macd_val: float) -> str:
+    n = 28
+    labels = [str(i + 1) for i in range(n)]
+    price = random.uniform(145.0, 158.0) if "JPY" in pair else random.uniform(1.04, 1.32)
+    step = 0.05 if price > 50 else 0.0005
+    drift = step * 0.25 if direction == "CALL" else -step * 0.25
+    decimals = 2 if price > 50 else 5
 
-    ax_price = fig.add_subplot(gs[0], facecolor="#0e1420")
-    ax_vol = fig.add_subplot(gs[1], sharex=ax_price, facecolor="#0e1420")
-    ax_osc = fig.add_subplot(gs[2], sharex=ax_price, facecolor="#0e1420")
-
-    n = 42
-    x = np.arange(n)
-    base = random.uniform(0.65, 1.35) if "USD" in pair or "EUR" in pair or "GBP" in pair else random.uniform(70.0, 165.0)
-    step_scale = 0.0008 if base < 10 else 0.08
-
-    drift = step_scale * 0.22 if direction == "CALL" else -step_scale * 0.22
-    closes = [base]
-    for i in range(1, n):
-        noise = random.gauss(drift, step_scale * 0.85)
-        # Bias final candles toward signal direction for visual realism
-        if i >= n - 4:
-            noise += step_scale * (0.45 if direction == "CALL" else -0.45)
-        closes.append(max(0.0001, closes[-1] + noise))
-
-    closes = np.array(closes)
-    opens = np.roll(closes, 1)
-    opens[0] = closes[0] - drift
-
-    highs = np.maximum(opens, closes) + np.abs(np.random.normal(step_scale * 0.45, step_scale * 0.25, n))
-    lows = np.minimum(opens, closes) - np.abs(np.random.normal(step_scale * 0.45, step_scale * 0.25, n))
-
-    # EMAs
-    ema_fast = np.convolve(closes, np.ones(7) / 7, mode="same")
-    ema_slow = np.convolve(closes, np.ones(14) / 14, mode="same")
-
+    prices: List[float] = []
+    ema_line: List[float] = []
     for i in range(n):
-        is_bull = closes[i] >= opens[i]
-        color = "#00e676" if is_bull else "#ff1744"
-        ax_price.plot([i, i], [lows[i], highs[i]], color=color, linewidth=1.1, alpha=0.9)
-        body_low = min(opens[i], closes[i])
-        body_high = max(opens[i], closes[i])
-        body_h = max(body_high - body_low, step_scale * 0.08)
-        rect = plt.Rectangle(
-            (i - 0.32, body_low),
-            0.64,
-            body_h,
-            facecolor=color,
-            edgecolor=color,
-            alpha=0.95,
-        )
-        ax_price.add_patch(rect)
+        bias = step * 0.45 * (1 if direction == "CALL" else -1) if i >= n - 4 else 0.0
+        price = max(0.0001, price + drift + bias + random.uniform(-step * 0.6, step * 0.6))
+        prices.append(round(price, decimals))
+        ema_line.append(round(price - drift * 1.4, decimals))
 
-    ax_price.plot(x, ema_fast, color="#00e5ff", linewidth=1.4, label="EMA (7)")
-    ax_price.plot(x, ema_slow, color="#ffab00", linewidth=1.3, label="EMA (14)")
+    line_color = "#00e676" if direction == "CALL" else "#ff1744"
+    fill_color = "rgba(0,230,118,0.15)" if direction == "CALL" else "rgba(255,23,68,0.15)"
 
-    last_price = closes[-1]
-    badge_color = "#00e676" if direction == "CALL" else "#ff1744"
-    ax_price.axhline(last_price, color=badge_color, linestyle="--", linewidth=0.9, alpha=0.75)
-    ax_price.set_title(
-        f"{BOT_NAME}  |  {pair}  |  SIGNAL: {direction}  |  PRICE: {last_price:.5f}" if base < 10 else f"{BOT_NAME}  |  {pair}  |  SIGNAL: {direction}  |  PRICE: {last_price:.2f}",
-        color="#e2e8f0",
-        fontsize=10,
-        fontweight="bold",
-        loc="left",
-        pad=8,
-    )
-    ax_price.legend(loc="upper left", fontsize=7.5, frameon=True, facecolor="#141c2b", edgecolor="#263248")
-    ax_price.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, alpha=0.7)
-    ax_price.tick_params(colors="#94a3b8", labelsize=7.5)
-    plt.setp(ax_price.get_xticklabels(), visible=False)
+    chart_cfg = {
+        "type": "line",
+        "data": {
+            "labels": labels,
+            "datasets": [
+                {
+                    "label": f"{pair} ({direction})",
+                    "data": prices,
+                    "borderColor": line_color,
+                    "backgroundColor": fill_color,
+                    "borderWidth": 2.5,
+                    "fill": True,
+                    "tension": 0.25,
+                    "pointRadius": 1.5,
+                },
+                {
+                    "label": "EMA (7)",
+                    "data": ema_line,
+                    "borderColor": "#00e5ff",
+                    "borderWidth": 1.5,
+                    "fill": False,
+                    "tension": 0.3,
+                    "pointRadius": 0,
+                },
+            ],
+        },
+        "options": {
+            "plugins": {
+                "title": {
+                    "display": True,
+                    "text": f"{BOT_NAME} | {pair} | {direction} | RSI {rsi_val} | MACD {macd_val:+.2f}",
+                    "color": "#e2e8f0",
+                    "font": {"size": 12, "weight": "bold"},
+                },
+                "legend": {"labels": {"color": "#94a3b8"}},
+            },
+            "scales": {
+                "x": {"ticks": {"color": "#64748b"}, "grid": {"color": "#1e293b"}},
+                "y": {"ticks": {"color": "#94a3b8"}, "grid": {"color": "#1e293b"}},
+            },
+        },
+    }
 
-    # Volume bars
-    vols = np.random.randint(20, 100, size=n)
-    vol_colors = ["#00e676" if closes[i] >= opens[i] else "#ff1744" for i in range(n)]
-    ax_vol.bar(x, vols, color=vol_colors, width=0.55, alpha=0.7)
-    ax_vol.set_ylabel("VOL", color="#94a3b8", fontsize=7.5)
-    ax_vol.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, alpha=0.6)
-    ax_vol.tick_params(colors="#94a3b8", labelsize=7)
-    plt.setp(ax_vol.get_xticklabels(), visible=False)
-
-    # RSI / MACD sub-panel
-    rsi_series = np.clip(np.random.normal(rsi_val, 5.5, size=n), 15, 88)
-    rsi_series[-1] = rsi_val
-    ax_osc.plot(x, rsi_series, color="#c084fc", linewidth=1.2, label=f"RSI: {rsi_val:.1f}")
-    ax_osc.axhline(70, color="#ff5252", linestyle="--", linewidth=0.7, alpha=0.6)
-    ax_osc.axhline(30, color="#69f0ae", linestyle="--", linewidth=0.7, alpha=0.6)
-    ax_osc.set_ylabel("RSI", color="#94a3b8", fontsize=7.5)
-    ax_osc.set_xlabel(f"MACD: {macd_val:.2f}  •  {BOT_NAME} Engine", color="#64748b", fontsize=8)
-    ax_osc.legend(loc="upper left", fontsize=7, frameon=True, facecolor="#141c2b", edgecolor="#263248")
-    ax_osc.grid(True, color="#1e293b", linestyle=":", linewidth=0.6, alpha=0.6)
-    ax_osc.tick_params(colors="#94a3b8", labelsize=7)
-
-    fig.subplots_adjust(left=0.09, right=0.97, top=0.90, bottom=0.11)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    encoded = quote(json.dumps(chart_cfg, separators=(",", ":")))
+    return f"https://quickchart.io/chart?width=800&height=420&backgroundColor=%230b0f17&c={encoded}"
 
 
 # ==========================================
-# KEYBOARDS & TEXT TEMPLATES
+# KEYBOARDS & TEMPLATES
 # ==========================================
 def main_menu_keyboard(auto_active: bool = False) -> InlineKeyboardMarkup:
     rows = []
@@ -306,7 +269,7 @@ def about_text() -> str:
         "• AI-powered technical analysis\n"
         "• Multiple indicators (EMA, RSI, MACD)\n"
         "• Auto trading signal mode\n"
-        "• Real-time dark candlestick charts\n"
+        "• Real-time dark charts\n"
         "• Win/loss & P/L tracking\n\n"
         "⚠️ <i>Binary trading carries risk. Always manage your capital responsibly.</i>"
     )
@@ -338,7 +301,7 @@ async def dispatch_signal(
         macd_val = round(random.uniform(-0.35, -0.01), 2)
         signals_str = "BEARISH_TREND, PRICE_BELOW_EMA, MACD_BEARISH_CROSS"
 
-    chart_buf = generate_dark_chart(pair, direction, rsi_val, macd_val)
+    chart_url = build_dark_chart_url(pair, direction, rsi_val, macd_val)
 
     caption = (
         "✨ <b>SIGNAL GENERATED</b> ✨\n"
@@ -362,7 +325,7 @@ async def dispatch_signal(
 
     await context.bot.send_photo(
         chat_id=chat_id,
-        photo=chart_buf,
+        photo=chart_url,
         caption=caption,
         parse_mode=ParseMode.HTML,
         reply_markup=reply_markup,
@@ -372,7 +335,6 @@ async def dispatch_signal(
     st["daily_used"] += 1
     st["total_signals"] += 1
 
-    # Wait 60s for 1-minute expiry check
     await asyncio.sleep(60)
 
     is_win = random.random() < 0.78
@@ -493,7 +455,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     elif data == "manual_signal":
         status_msg = await query.message.reply_text("📡 <i>Fetching markets...</i>", parse_mode=ParseMode.HTML)
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.5)
         await status_msg.edit_text(
             "📊 <b>SELECT MARKET</b>\n<i>Higher payout = better return</i>",
             parse_mode=ParseMode.HTML,
@@ -507,7 +469,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"🔍 <i>Analyzing {pair}...</i>",
             parse_mode=ParseMode.HTML,
         )
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.8)
         await analyzing_msg.delete()
         asyncio.create_task(
             dispatch_signal(
@@ -549,14 +511,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 # ==========================================
-# RENDER HEALTH SERVER + TELEGRAM POLLING
+# RENDER HEALTH SERVER & SELF-PING
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
-    return web.Response(text=f"{BOT_NAME} is running!")
+    return web.json_response({"status": "ok", "bot": BOT_NAME, "url": RENDER_URL})
+
+
+async def keep_alive_pinger() -> None:
+    health_endpoint = f"{RENDER_URL}/health"
+    async with aiohttp.ClientSession() as session:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(health_endpoint, timeout=15) as resp:
+                    logger.info("Keep-alive ping to %s -> %s", health_endpoint, resp.status)
+            except Exception as exc:
+                logger.warning("Keep-alive ping failed: %s", exc)
 
 
 async def run_bot_and_server() -> None:
-    # Start lightweight HTTP server so Render Web Service stays healthy
     app_web = web.Application()
     app_web.router.add_get("/", health_handler)
     app_web.router.add_get("/health", health_handler)
@@ -564,7 +537,7 @@ async def run_bot_and_server() -> None:
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("HTTP health server listening on port %s", PORT)
+    logger.info("HTTP health server listening on port %s (%s)", PORT, RENDER_URL)
 
     tg_app = Application.builder().token(BOT_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", start_cmd))
@@ -575,10 +548,13 @@ async def run_bot_and_server() -> None:
     await tg_app.updater.start_polling(drop_pending_updates=True)
     logger.info("%s polling started.", BOT_NAME)
 
+    pinger_task = asyncio.create_task(keep_alive_pinger())
+
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
+        pinger_task.cancel()
         await tg_app.updater.stop()
         await tg_app.stop()
         await tg_app.shutdown()
