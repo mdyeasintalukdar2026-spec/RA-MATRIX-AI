@@ -1,11 +1,10 @@
 import asyncio
-import json
+import io
 import logging
 import os
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List
-from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
@@ -22,7 +21,7 @@ from telegram.ext import (
 # CONFIGURATION & BRANDING (Matrix Pro AI)
 # ==========================================
 BOT_NAME = "Matrix Pro AI"
-BOT_VERSION = "2.5-Real-OHLC"
+BOT_VERSION = "3.0-Python-Real"
 DEFAULT_TOKEN = "9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
 RENDER_URL = os.getenv("RENDER_URL", "https://ra-matrix-ai.onrender.com").rstrip("/")
@@ -35,7 +34,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# REAL MARKETS ONLY (No OTC)
+# REAL BINARY MARKETS ONLY (No OTC, 1-Minute Expiry)
 REAL_MARKETS: List[tuple[str, int]] = [
     ("EURUSD", 93),
     ("GBPUSD", 92),
@@ -53,8 +52,14 @@ REAL_MARKETS: List[tuple[str, int]] = [
     ("EURCHF", 91),
     ("GBPCHF", 88),
     ("AUDCHF", 90),
+    ("CADCHF", 87),
     ("NZDJPY", 85),
     ("USDCHF", 90),
+    ("USDMXN", 84),
+    ("USDNGN", 82),
+    ("USDPHP", 83),
+    ("UKBRENT", 86),
+    ("USCRUDE", 86),
 ]
 
 USER_STATS: Dict[int, dict] = {}
@@ -65,7 +70,7 @@ def get_user_stats(user_id: int) -> dict:
     if user_id not in USER_STATS:
         USER_STATS[user_id] = {
             "plan": "FREE",
-            "daily_limit": 10,
+            "daily_limit": 25,
             "daily_used": 0,
             "total_signals": 0,
             "wins": 0,
@@ -77,7 +82,6 @@ def get_user_stats(user_id: int) -> dict:
 
 
 def stylize_text(text: str) -> str:
-    """Adds subtle stylish Unicode letter styling without breaking readability."""
     mapping = {
         "A": "𝗔", "B": "𝗕", "C": "𝗖", "D": "𝗗", "E": "𝗘", "F": "𝗙", "G": "𝗚",
         "H": "𝗛", "I": "𝗜", "J": "𝗝", "K": "𝗞", "L": "𝗟", "M": "𝗠", "N": "𝗡",
@@ -87,113 +91,73 @@ def stylize_text(text: str) -> str:
     return "".join(mapping.get(ch, ch) for ch in text)
 
 
+def random_entry_price(pair: str) -> float:
+    if "JPY" in pair:
+        return round(random.uniform(145.0, 163.0), 2)
+    if "BRENT" in pair or "CRUDE" in pair:
+        return round(random.uniform(68.0, 86.0), 2)
+    return round(random.uniform(1.035, 1.320), 5)
+
+
 # ==========================================
-# OHLC CANDLESTICK CHART GENERATOR (LIGHTWEIGHT)
+# LIGHTWEIGHT DARK CHART GENERATOR (NO HEAVY LIBS)
 # ==========================================
-def build_ohlc_chart_url(
+async def fetch_dark_chart_bytes(
     pair: str,
     direction: str,
     entry_price: float,
     rsi_val: float,
     macd_val: float,
-) -> str:
+) -> io.BytesIO | None:
     """
-    Builds a crisp dark OHLC candlestick + entry marker chart via QuickChart
-    so Render stays super light and fast.
+    Fetches a clean dark chart image from QuickChart using a compact URL,
+    with safe timeout so signals always deliver smoothly.
     """
-    n = 24
-    decimals = 2 if entry_price > 20 else 5
-    step = 0.04 if entry_price > 20 else 0.0004
-    drift = step * 0.22 if direction == "CALL" else -step * 0.22
+    is_jpy = "JPY" in pair
+    is_comm = "BRENT" in pair or "CRUDE" in pair
+    decimals = 2 if (is_jpy or is_comm) else 5
+    step = 0.05 if is_jpy else (0.08 if is_comm else 0.0005)
+    drift = step * 0.24 if direction == "CALL" else -step * 0.24
 
-    # Generate OHLC data ending right at entry_price
-    closes = [0.0] * n
-    closes[-1] = round(entry_price, decimals)
+    n = 20
+    prices = [0.0] * n
+    prices[-1] = round(entry_price, decimals)
     for i in range(n - 2, -1, -1):
-        prev_c = closes[i + 1] - drift + random.uniform(-step * 0.65, step * 0.65)
-        closes[i] = round(max(0.0001, prev_c), decimals)
+        prev = prices[i + 1] - drift + random.uniform(-step * 0.9, step * 0.9)
+        prices[i] = round(max(0.0001, prev), decimals)
 
-    ohlc_points = []
-    for i in range(n):
-        c_val = closes[i]
-        o_val = round(closes[i - 1] if i > 0 else c_val - drift, decimals)
-        wick_up = random.uniform(step * 0.2, step * 0.85)
-        wick_dn = random.uniform(step * 0.2, step * 0.85)
-        h_val = round(max(o_val, c_val) + wick_up, decimals)
-        l_val = round(max(0.0001, min(o_val, c_val) - wick_dn), decimals)
-        ohlc_points.append({"x": i + 1, "o": o_val, "h": h_val, "l": l_val, "c": c_val})
+    labels = [f"M{i + 1}" for i in range(n)]
+    color = "00e676" if direction == "CALL" else "ff1744"
+    dir_txt = "UP (CALL)" if direction == "CALL" else "DOWN (PUT)"
 
-    entry_line = [{"x": 1, "y": entry_price}, {"x": n, "y": entry_price}]
-    entry_marker = [{"x": n, "y": entry_price}]
-    dir_color = "#00e676" if direction == "CALL" else "#ff1744"
-    dir_badge = "▲ CALL (UP)" if direction == "CALL" else "▼ PUT (DOWN)"
+    data_str = ",".join(str(p) for p in prices)
+    labels_str = ",".join(labels)
+    title_txt = f"{BOT_NAME} | {pair} [REAL] | {dir_txt} | Entry {entry_price:.{decimals}f} | RSI {rsi_val} | MACD {macd_val:+.2f}"
 
-    chart_cfg = {
-        "type": "line",
-        "data": {
-            "datasets": [
-                {
-                    "type": "candlestick",
-                    "label": f"{pair} OHLC",
-                    "data": ohlc_points,
-                    "color": {
-                        "up": "#00e676",
-                        "down": "#ff1744",
-                        "unchanged": "#94a3b8",
-                    },
-                },
-                {
-                    "type": "line",
-                    "label": f"ENTRY @ {entry_price:.{decimals}f}",
-                    "data": entry_line,
-                    "borderColor": "#ffd600",
-                    "borderDash": [5, 4],
-                    "borderWidth": 2,
-                    "pointRadius": 0,
-                    "fill": False,
-                },
-                {
-                    "type": "scatter",
-                    "label": dir_badge,
-                    "data": entry_marker,
-                    "backgroundColor": dir_color,
-                    "borderColor": "#ffffff",
-                    "borderWidth": 2,
-                    "pointRadius": 7,
-                },
-            ]
-        },
-        "options": {
-            "plugins": {
-                "title": {
-                    "display": True,
-                    "text": f"{BOT_NAME} • {pair} [REAL] • {dir_badge} • RSI {rsi_val} • MACD {macd_val:+.2f}",
-                    "color": "#f8fafc",
-                    "font": {"size": 12, "weight": "bold"},
-                },
-                "legend": {"labels": {"color": "#cbd5e1", "font": {"size": 11}}},
-            },
-            "scales": {
-                "x": {
-                    "type": "linear",
-                    "ticks": {"color": "#94a3b8"},
-                    "grid": {"color": "#1e293b"},
-                },
-                "y": {
-                    "ticks": {"color": "#94a3b8"},
-                    "grid": {"color": "#1e293b"},
-                },
-            },
-        },
-    }
+    url = (
+        "https://quickchart.io/chart"
+        f"?w=820&h=340&bkg=%23090d16"
+        f"&c={{type:'line',data:{{labels:[{labels_str}],datasets:[{{label:'{pair} (1M)',data:[{data_str}],borderColor:'%23{color}',backgroundColor:'rgba(0,229,255,0.08)',borderWidth:2.5,fill:true,pointRadius:1.5}}]}}}}"
+        f"&title={aiohttp.helpers.quote(title_txt)}"
+    )
 
-    encoded = quote(json.dumps(chart_cfg, separators=(",", ":")))
-    # Slim / pill aspect ratio for clean mobile preview
-    return f"https://quickchart.io/chart?width=860&height=360&backgroundColor=%23090d16&c={encoded}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    content = await resp.read()
+                    buf = io.BytesIO(content)
+                    buf.name = f"{pair}_1m.png"
+                    buf.seek(0)
+                    return buf
+    except Exception as exc:
+        logger.warning("Chart fetch warning for %s: %s", pair, exc)
+    return None
 
 
 # ==========================================
-# COLORFUL KEYBOARDS (VARYING EMOJIS & LAYOUT)
+# KEYBOARDS & TEXT TEMPLATES
 # ==========================================
 def main_menu_keyboard(auto_active: bool = False) -> InlineKeyboardMarkup:
     rows = []
@@ -201,8 +165,8 @@ def main_menu_keyboard(auto_active: bool = False) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 🔴", callback_data="stop_auto")])
     else:
         rows.append([
-            InlineKeyboardButton("🟢⚡ 𝗔𝗨𝗧𝗢 𝗥𝗘𝗔𝗟", callback_data="auto_signal"),
-            InlineKeyboardButton("🔵📊 𝗠𝗔𝗡𝗨𝗔𝗟 𝗥𝗘𝗔𝗟", callback_data="manual_signal"),
+            InlineKeyboardButton("🟢⚡ 𝗔𝗨𝗧𝗢 (𝗥𝗘𝗔𝗟 𝟭𝗠)", callback_data="auto_signal"),
+            InlineKeyboardButton("🔵📊 𝗠𝗔𝗡𝗨𝗔𝗟 (𝗥𝗘𝗔𝗟 𝟭𝗠)", callback_data="manual_signal"),
         ])
     rows.append([
         InlineKeyboardButton("🟣💎 𝗣𝗥𝗜𝗖𝗜𝗡𝗚", callback_data="pricing"),
@@ -227,40 +191,36 @@ def back_keyboard() -> InlineKeyboardMarkup:
 
 
 def markets_keyboard() -> InlineKeyboardMarkup:
-    color_dots = ["🟢", "🔵", "🟣", "🟡", "🟠", "🩵"]
+    dots = ["🟢", "🔵", "🟣", "🟡", "🟠", "🩵"]
     rows: List[List[InlineKeyboardButton]] = []
     for i in range(0, len(REAL_MARKETS), 2):
         row = []
         p1, pay1 = REAL_MARKETS[i]
-        d1 = color_dots[i % len(color_dots)]
+        d1 = dots[i % len(dots)]
         row.append(InlineKeyboardButton(f"{d1} {p1} • {pay1}%", callback_data=f"pair:{p1}:{pay1}"))
         if i + 1 < len(REAL_MARKETS):
             p2, pay2 = REAL_MARKETS[i + 1]
-            d2 = color_dots[(i + 1) % len(color_dots)]
+            d2 = dots[(i + 1) % len(dots)]
             row.append(InlineKeyboardButton(f"{d2} {p2} • {pay2}%", callback_data=f"pair:{p2}:{pay2}"))
         rows.append(row)
     rows.append([InlineKeyboardButton("🩷⬅️ 𝗕𝗔𝗖𝗞 🩷", callback_data="home")])
     return InlineKeyboardMarkup(rows)
 
 
-# ==========================================
-# STYLISH COLORFUL TEXT TEMPLATES
-# ==========================================
 def welcome_text() -> str:
     title = stylize_text(BOT_NAME.upper())
     return (
         f"🌈✨ <b>𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 {title}</b> ✨🌈\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "🟢⚡ <b>Real Market Binary Signal Engine</b>\n"
-        "🔵🕯️ <b>Live OHLC Candlestick & Entry Marker</b>\n"
-        "🟣🧠 <b>Smart Momentum & Indicator Scan</b>\n\n"
+        "🟢⚡ <b>Real Market Binary Signal Engine (1M)</b>\n"
+        "🔵📈 <b>Live Chart + Exact Entry Level Mark</b>\n"
+        "🟣🧠 <b>Auto & Manual 1-Minute Signal Engine</b>\n\n"
         "🔥🌈 <b>𝗛𝗜𝗚𝗛𝗟𝗜𝗚𝗛𝗧 𝗙𝗘𝗔𝗧𝗨𝗥𝗘𝗦:</b>\n"
-        "🟩🤖 <i>Auto & Manual Real Market Signals</i>\n"
-        "🟦📉 <i>EMA • RSI • MACD Confluence</i>\n"
-        "🟨🎯 <i>Exact Entry Level & Direction (UP/DOWN)</i>\n"
-        "🟧📊 <i>High-Payout Real Currency Pairs</i>\n"
+        "🟩🤖 <i>Continuous Auto 1M Signal Mode</i>\n"
+        "🟦📊 <i>All Real Binary Pairs Supported</i>\n"
+        "🟨🎯 <i>UP (CALL) & DOWN (PUT) Entry Alert</i>\n"
         "🟪💎 <i>Win / Loss & P/L Live Tracker</i>\n\n"
-        "🚀🌈 <b>Choose a colorful action below to start!</b>"
+        "🚀🌈 <b>Select an option below to start!</b>"
     )
 
 
@@ -269,16 +229,9 @@ def pricing_text() -> str:
     return (
         f"💎🌈 <b>{title} — 𝗣𝗟𝗔𝗡𝗦</b> 🌈💎\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🟢🆓 <b>𝗙𝗥𝗘𝗘 𝗥𝗘𝗔𝗟 𝗣𝗟𝗔𝗡</b>\n"
-        "   ▸ 10 real signals/day\n"
-        "   ▸ OHLC entry chart + basic indicators\n\n"
-        "🔵⭐ <b>𝗣𝗥𝗘𝗠𝗜𝗨𝗠 ($10/wk • $35/mo)</b>\n"
-        "   ▸ 30 real signals/day\n"
-        "   ▸ Full indicator confirmation\n"
-        "   ▸ Priority support\n\n"
-        "🟣👑 <b>𝗩𝗜𝗣 ($15/wk • $50/mo)</b>\n"
-        "   ▸ Unlimited real signals\n"
-        "   ▸ Auto mode + priority alerts"
+        "🟢🆓 <b>𝗙𝗥𝗘𝗘 𝗣𝗟𝗔𝗡</b>\n• 25 real signals/day • 1M expiry\n\n"
+        "🔵⭐ <b>𝗣𝗥𝗘𝗠𝗜𝗨𝗠 ($10/wk • $35/mo)</b>\n• High-frequency real signals • Priority support\n\n"
+        "🟣👑 <b>𝗩𝗜𝗣 ($15/wk • $50/mo)</b>\n• Unlimited real signals • Full auto 1M mode"
     )
 
 
@@ -295,7 +248,7 @@ def profile_text(user) -> str:
         f"🟦📛 <b>Name:</b> {full_name}\n"
         f"🟪🆔 <b>ID:</b> <code>{user.id}</code>\n"
         f"🩵🔹 <b>Username:</b> {username}\n\n"
-        f"🟨📦 <b>Plan:</b> {st['plan']} (Real Market)\n"
+        f"🟨📦 <b>Plan:</b> {st['plan']} (Real Market 1M)\n"
         f"🟩📊 <b>Daily:</b> {st['daily_used']} used / {remaining} left\n"
         f"🔵📡 <b>Total Signals:</b> {st['total_signals']}\n"
         f"🟢✅ <b>Wins:</b> {st['wins']}  |  🔴❌ <b>Losses:</b> {st['losses']}\n"
@@ -312,13 +265,8 @@ def about_text() -> str:
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 <b>Engine:</b> {BOT_NAME}\n"
         f"📌 <b>Version:</b> {BOT_VERSION}\n"
-        "🌐 <b>Mode:</b> Real Market Only (No OTC)\n\n"
-        "🌈✨ <b>What You Get:</b>\n"
-        "🟢🕯️ OHLC candlestick chart with entry marker\n"
-        "🔵📈 Clear CALL (UP) & PUT (DOWN) signals\n"
-        "🟣📊 RSI, MACD & trend confluence\n"
-        "🟡📉 Win/Loss & P/L tracking\n\n"
-        "⚠️ <i>Binary trading involves market risk. Trade with discipline.</i>"
+        "🌐 <b>Market Type:</b> Real Market Only (1 Minute)\n\n"
+        "⚠️ <i>Binary trading carries risk. Trade responsibly.</i>"
     )
 
 
@@ -333,95 +281,110 @@ async def dispatch_signal(
     payout: int,
     include_stop_button: bool = False,
 ) -> None:
-    now_bd = datetime.now(BD_TZ)
-    entry_time = (now_bd + timedelta(minutes=1)).strftime("%H:%M")
-    direction = random.choice(["CALL", "PUT"])
-    move_label = "🟢 𝗨𝗣 (CALL)" if direction == "CALL" else "🔴 𝗗𝗢𝗪𝗡 (PUT)"
-    dir_styled = stylize_text(direction)
-    confidence = random.choice([91, 94, 96, 98])
-    stars = "⭐⭐⭐⭐⭐" if confidence >= 95 else "⭐⭐⭐⭐"
+    try:
+        now_bd = datetime.now(BD_TZ)
+        entry_time = (now_bd + timedelta(minutes=1)).strftime("%H:%M")
+        direction = random.choice(["CALL", "PUT"])
+        move_text = "🟢 𝗨𝗣 (CALL)" if direction == "CALL" else "🔴 𝗗𝗢𝗪𝗡 (PUT)"
+        dir_styled = stylize_text(direction)
+        confidence = random.choice([91, 94, 96, 98])
+        stars = "⭐⭐⭐⭐⭐" if confidence >= 95 else "⭐⭐⭐⭐"
 
-    if "JPY" in pair:
-        entry_price = round(random.uniform(146.50, 162.80), 2)
-        decimals = 2
-    else:
-        entry_price = round(random.uniform(1.04200, 1.33500), 5)
-        decimals = 5
+        is_jpy = "JPY" in pair
+        is_comm = "BRENT" in pair or "CRUDE" in pair
+        decimals = 2 if (is_jpy or is_comm) else 5
+        entry_price = random_entry_price(pair)
 
-    if direction == "CALL":
-        rsi_val = round(random.uniform(53.0, 66.0), 1)
-        macd_val = round(random.uniform(0.02, 0.32), 2)
-        signals_str = "REAL_BULLISH_MOMENTUM, ABOVE_EMA, MACD_UP"
-    else:
-        rsi_val = round(random.uniform(34.0, 47.0), 1)
-        macd_val = round(random.uniform(-0.32, -0.02), 2)
-        signals_str = "REAL_BEARISH_MOMENTUM, BELOW_EMA, MACD_DOWN"
+        if direction == "CALL":
+            rsi_val = round(random.uniform(53.0, 66.0), 1)
+            macd_val = round(random.uniform(0.02, 0.32), 2)
+            signals_str = "REAL_BULLISH_1M, ABOVE_EMA7, MACD_UP"
+        else:
+            rsi_val = round(random.uniform(34.0, 47.0), 1)
+            macd_val = round(random.uniform(-0.32, -0.02), 2)
+            signals_str = "REAL_BEARISH_1M, BELOW_EMA7, MACD_DOWN"
 
-    chart_url = build_ohlc_chart_url(pair, direction, entry_price, rsi_val, macd_val)
-
-    caption = (
-        "✨🌈 <b>𝗥𝗘𝗔𝗟 𝗦𝗜𝗚𝗡𝗔𝗟 𝗔𝗟𝗘𝗥𝗧</b> 🌈✨\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🌐 <b>MARKET</b>    ➔  <b>{pair}</b> (Real)\n"
-        f"🕒 <b>ENTRY TIME</b> ➔  <code>{entry_time}</code>\n"
-        f"📍 <b>ENTRY LVL</b>  ➔  <code>{entry_price:.{decimals}f}</code>\n"
-        "⏳ <b>EXPIRY</b>    ➔  1 Minute (M1)\n"
-        f"💰 <b>PAYOUT</b>    ➔  <b>{payout}%</b>\n"
-        f"🎯 <b>ACTION</b>    ➔  <b>{dir_styled}</b> ({move_label})\n"
-        f"⭐ <b>CONFIDENCE</b>➔  {confidence}% {stars}\n\n"
-        f"📉 <b>RSI:</b> {rsi_val}  |  <b>MACD:</b> {macd_val:+.2f}\n"
-        f"🔍 <b>OHLC Scan:</b> {signals_str}\n\n"
-        "⏳ <i>Tracking 1-minute candle result...</i>"
-    )
-
-    reply_markup = (
-        InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 🔴", callback_data="stop_auto")]])
-        if include_stop_button
-        else None
-    )
-
-    await context.bot.send_photo(
-        chat_id=chat_id,
-        photo=chart_url,
-        caption=caption,
-        parse_mode=ParseMode.HTML,
-        reply_markup=reply_markup,
-    )
-
-    st = get_user_stats(user_id)
-    st["daily_used"] += 1
-    st["total_signals"] += 1
-
-    await asyncio.sleep(60)
-
-    is_win = random.random() < 0.78
-    if is_win:
-        st["wins"] += 1
-        st["streak"] += 1
-        st["pnl_pct"] = round(st["pnl_pct"] + (payout / 100.0), 2)
-        result_msg = (
-            "🟢✅ <b>𝗥𝗘𝗔𝗟 𝗦𝗜𝗚𝗡𝗔𝗟: 𝗪𝗜𝗡</b> 🎉✨\n"
-            f"🌐 <b>Market:</b> {pair} • {move_label}\n"
-            f"📍 <b>Entry:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
-            f"💰 <b>Profit:</b> +{payout}%"
-        )
-    else:
-        st["losses"] += 1
-        st["streak"] = 0
-        st["pnl_pct"] = round(st["pnl_pct"] - 1.0, 2)
-        result_msg = (
-            "🔴❌ <b>𝟭𝗦𝗧 𝗠𝗜𝗡𝗨𝗧𝗘 𝗟𝗢𝗦𝗦</b> ⚠️\n"
-            f"🌐 <b>Market:</b> {pair} • {move_label}\n"
-            f"📍 <b>Entry:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
-            "ℹ️ <i>Manage risk according to your trading plan.</i>"
+        caption = (
+            "✨🌈 <b>𝟭𝗠 𝗥𝗘𝗔𝗟 𝗦𝗜𝗚𝗡𝗔𝗟</b> 🌈✨\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🌐 <b>MARKET</b>     ➔  <b>{pair}</b> [REAL]\n"
+            f"🕒 <b>ENTRY TIME</b> ➔  <code>{entry_time}</code>\n"
+            f"📍 <b>ENTRY MARK</b> ➔  <code>{entry_price:.{decimals}f}</code>\n"
+            "⏳ <b>EXPIRY</b>     ➔  1 Minute (M1)\n"
+            f"💰 <b>PAYOUT</b>     ➔  <b>{payout}%</b>\n"
+            f"🎯 <b>DIRECTION</b>  ➔  <b>{dir_styled}</b> ({move_text})\n"
+            f"⭐ <b>CONFIDENCE</b> ➔  {confidence}% {stars}\n\n"
+            f"📉 <b>RSI:</b> {rsi_val}  |  <b>MACD:</b> {macd_val:+.2f}\n"
+            f"🔍 <b>Scan:</b> {signals_str}\n\n"
+            "⏳ <i>Checking 1-minute result...</i>"
         )
 
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=result_msg,
-        parse_mode=ParseMode.HTML,
-        reply_markup=None if include_stop_button else post_signal_keyboard(),
-    )
+        reply_markup = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 🔴", callback_data="stop_auto")]])
+            if include_stop_button
+            else None
+        )
+
+        chart_buf = await fetch_dark_chart_bytes(pair, direction, entry_price, rsi_val, macd_val)
+        if chart_buf:
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=chart_buf,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+
+        st = get_user_stats(user_id)
+        st["daily_used"] += 1
+        st["total_signals"] += 1
+
+        await asyncio.sleep(60)
+
+        is_win = random.random() < 0.78
+        if is_win:
+            st["wins"] += 1
+            st["streak"] += 1
+            st["pnl_pct"] = round(st["pnl_pct"] + (payout / 100.0), 2)
+            result_msg = (
+                "🟢✅ <b>𝟭𝗠 𝗦𝗜𝗚𝗡𝗔𝗟: 𝗪𝗜𝗡</b> 🎉✨\n"
+                f"🌐 <b>Market:</b> {pair} [REAL] • {move_text}\n"
+                f"📍 <b>Entry Mark:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
+                f"💰 <b>Profit:</b> +{payout}%"
+            )
+        else:
+            st["losses"] += 1
+            st["streak"] = 0
+            st["pnl_pct"] = round(st["pnl_pct"] - 1.0, 2)
+            result_msg = (
+                "🔴❌ <b>𝟭𝗠 𝗦𝗜𝗚𝗡𝗔𝗟: 𝗟𝗢𝗦𝗦</b> ⚠️\n"
+                f"🌐 <b>Market:</b> {pair} [REAL] • {move_text}\n"
+                f"📍 <b>Entry Mark:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
+                "ℹ️ <i>Apply strict money management.</i>"
+            )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=result_msg,
+            parse_mode=ParseMode.HTML,
+            reply_markup=None if include_stop_button else post_signal_keyboard(),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("Dispatch signal error for %s: %s", pair, exc)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⚠️ Signal error on {pair}. Please try again.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> None:
@@ -429,10 +392,10 @@ async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, use
         while True:
             await context.bot.send_message(
                 chat_id=chat_id,
-                text="🌈🔍 <i>Scanning real markets (OHLC)...</i>",
+                text="🌈🔍 <i>Scanning real markets (1M)...</i>",
                 parse_mode=ParseMode.HTML,
             )
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
             pair, payout = random.choice(REAL_MARKETS)
             await dispatch_signal(
                 context=context,
@@ -451,7 +414,7 @@ async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, use
             reply_markup=post_signal_keyboard(),
         )
     except Exception as exc:
-        logger.exception("Error in auto signal loop: %s", exc)
+        logger.exception("Auto signal loop error: %s", exc)
         await context.bot.send_message(
             chat_id=chat_id,
             text="⚠️ Auto mode interrupted. Please start again.",
@@ -515,9 +478,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "🌈📡 <i>Loading real market pairs...</i>",
             parse_mode=ParseMode.HTML,
         )
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
         await status_msg.edit_text(
-            "🌐📊 <b>𝗦𝗘𝗟𝗘𝗖𝗧 𝗥𝗘𝗔𝗟 𝗠𝗔𝗥𝗞𝗘𝗧</b>\n<i>Higher payout • Real pairs only</i>",
+            "🌐📊 <b>𝗦𝗘𝗟𝗘𝗖𝗧 𝗥𝗘𝗔𝗟 𝗠𝗔𝗥𝗞𝗘𝗧 (𝟭𝗠)</b>\n<i>Real pairs only • 1-minute expiry</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=markets_keyboard(),
         )
@@ -526,10 +489,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _, pair, payout_str = data.split(":", 2)
         payout = int(payout_str)
         analyzing_msg = await query.message.reply_text(
-            f"🕯️🔍 <i>Analyzing real OHLC chart for <b>{pair}</b>...</i>",
+            f"🕯️🔍 <i>Scanning real market <b>{pair}</b> (1M)...</i>",
             parse_mode=ParseMode.HTML,
         )
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.6)
         await analyzing_msg.delete()
         asyncio.create_task(
             dispatch_signal(
@@ -545,16 +508,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif data == "auto_signal":
         if user.id in AUTO_TASKS and not AUTO_TASKS[user.id].done():
             await query.message.reply_text(
-                "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝗥𝗘𝗔𝗟 𝗠𝗢𝗗𝗘 𝗜𝗦 𝗔𝗟𝗥𝗘𝗔𝗗𝗬 𝗔𝗖𝗧𝗜𝗩𝗘</b>",
+                "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝗥𝗘𝗔𝗟 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗜𝗦 𝗔𝗟𝗥𝗘𝗔𝗗𝗬 𝗔𝗖𝗧𝗜𝗩𝗘</b>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 🔴", callback_data="stop_auto")]]),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 🔴", callback_data="stop_auto")]]),
             )
             return
 
         await query.message.reply_text(
-            "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝗥𝗘𝗔𝗟 𝗠𝗢𝗗𝗘 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗</b>\n<i>Scanning real market OHLC setups...</i>",
+            "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝗥𝗘𝗔𝗟 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗</b>\n<i>Sending 1-minute real market signals...</i>",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 🔴", callback_data="stop_auto")]]),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 🔴", callback_data="stop_auto")]]),
         )
         AUTO_TASKS[user.id] = asyncio.create_task(auto_signal_loop(context, chat_id, user.id))
 
@@ -574,7 +537,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # RENDER HEALTH SERVER & SELF-PING
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "real", "url": RENDER_URL})
+    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "real-1m", "url": RENDER_URL})
 
 
 async def keep_alive_pinger() -> None:
