@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ra-matrix-ai
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        value: 9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A
+      - key: RENDER_URL
+        value: https://ra-matrix-ai.onrender.com
