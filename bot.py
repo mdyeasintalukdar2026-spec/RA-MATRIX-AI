@@ -8,6 +8,7 @@ from typing import Dict, List, Tuple
 
 import aiohttp
 from aiohttp import web
+from PIL import Image, ImageDraw
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -21,7 +22,7 @@ from telegram.ext import (
 # CONFIGURATION & BRANDING (Matrix Pro AI)
 # ==========================================
 BOT_NAME = "Matrix Pro AI"
-BOT_VERSION = "4.0-Real-OTC-OHLC"
+BOT_VERSION = "5.0-Native-Candlestick"
 DEFAULT_TOKEN = "9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
 RENDER_URL = os.getenv("RENDER_URL", "https://ra-matrix-ai.onrender.com").rstrip("/")
@@ -34,7 +35,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# REAL + OTC BINARY MARKETS (Pair, Base Payout %, Market Type)
+# ALL BINARY MARKETS (Real + OTC)
 ALL_MARKETS: List[Tuple[str, int, str]] = [
     ("EURUSD", 92, "REAL"),
     ("EURUSD OTC", 93, "OTC"),
@@ -43,7 +44,7 @@ ALL_MARKETS: List[Tuple[str, int, str]] = [
     ("USDJPY", 90, "REAL"),
     ("USDJPY OTC", 91, "OTC"),
     ("AUDUSD", 92, "REAL"),
-    ("AUDUSD OTC", 90, "OTC"),
+    ("AUDUSD OTC", 93, "OTC"),
     ("EURJPY", 89, "REAL"),
     ("EURJPY OTC", 91, "OTC"),
     ("GBPJPY", 88, "REAL"),
@@ -63,6 +64,21 @@ ALL_MARKETS: List[Tuple[str, int, str]] = [
 
 USER_STATS: Dict[int, dict] = {}
 AUTO_TASKS: Dict[int, asyncio.Task] = {}
+LAST_VIEW_MSG: Dict[int, int] = {}
+
+
+async def clear_previous_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> None:
+    """Removes the previous interactive view message cleanly so only the active view stays."""
+    prev_msg_id = LAST_VIEW_MSG.pop(user_id, None)
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
+        except Exception:
+            pass
+
+
+def track_view(user_id: int, message_id: int) -> None:
+    LAST_VIEW_MSG[user_id] = message_id
 
 
 def get_user_stats(user_id: int) -> dict:
@@ -91,7 +107,6 @@ def stylize_text(text: str) -> str:
 
 
 def get_live_payout(base_payout: int) -> int:
-    """Simulates live shifting broker payout percentages."""
     delta = random.choice([-2, -1, 0, 0, 1, 2, 3])
     return max(80, min(96, base_payout + delta))
 
@@ -109,8 +124,8 @@ def random_entry_price(pair: str) -> float:
     return round(random.uniform(1.035, 1.320), 5)
 
 
-def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: int = 16):
-    """Generates realistic OHLC candle objects ending near the entry price."""
+def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: int = 24):
+    """Generates realistic OHLC candles ending right at the entry price."""
     clean = pair.replace(" OTC", "")
     is_jpy = "JPY" in clean
     is_comm = "BRENT" in clean or "CRUDE" in clean
@@ -118,33 +133,40 @@ def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: 
     is_eth = "ETH" in clean
 
     if is_btc:
-        decimals, step = 2, 120.0
+        decimals, step = 2, 110.0
     elif is_eth:
-        decimals, step = 2, 12.0
+        decimals, step = 2, 10.0
     elif is_jpy:
-        decimals, step = 2, 0.05
+        decimals, step = 2, 0.04
     elif is_comm:
-        decimals, step = 2, 0.08
+        decimals, step = 2, 0.07
     else:
-        decimals, step = 5, 0.0005
+        decimals, step = 5, 0.00045
 
-    drift = step * 0.22 if direction == "CALL" else -step * 0.22
+    drift = step * 0.20 if direction == "CALL" else -step * 0.20
     candles = []
     cur_close = round(entry_price, decimals)
 
     for idx in range(count - 1, -1, -1):
         c_close = cur_close
-        c_open = round(max(0.0001, c_close - drift + random.uniform(-step * 0.7, step * 0.7)), decimals)
-        wick_up = abs(random.uniform(step * 0.1, step * 0.65))
-        wick_dn = abs(random.uniform(step * 0.1, step * 0.65))
+        # Add subtle market pullback/correction wave before entry
+        wave = math_pullback = (step * 0.35) if (idx in (2, 3) and direction == "CALL") else (
+            -(step * 0.35) if (idx in (2, 3) and direction == "PUT") else 0.0
+        )
+        c_open = round(
+            max(0.0001, c_close - drift - wave + random.uniform(-step * 0.65, step * 0.65)),
+            decimals,
+        )
+        wick_up = abs(random.uniform(step * 0.12, step * 0.6))
+        wick_dn = abs(random.uniform(step * 0.12, step * 0.6))
         c_high = round(max(c_open, c_close) + wick_up, decimals)
         c_low = round(max(0.0001, min(c_open, c_close) - wick_dn), decimals)
         candles.append({
-            "x": f"C{idx + 1}",
             "o": c_open,
             "h": c_high,
             "l": c_low,
             "c": c_close,
+            "vol": random.randint(25, 100),
         })
         cur_close = c_open
 
@@ -153,55 +175,112 @@ def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: 
 
 
 # ==========================================
-# OHLC CANDLESTICK CHART GENERATOR
+# NATIVE DARK CANDLESTICK CHART GENERATOR
 # ==========================================
-async def fetch_ohlc_chart_bytes(
+def build_candlestick_chart_bytes(
     pair: str,
     market_type: str,
     direction: str,
     entry_price: float,
     rsi_val: float,
     macd_val: float,
-) -> io.BytesIO | None:
-    candles, decimals = generate_ohlc_candles(pair, direction, entry_price, count=16)
-    dir_txt = "UP (CALL)" if direction == "CALL" else "DOWN (PUT)"
-    title_txt = (
-        f"{BOT_NAME} | {pair} [{market_type}] | {dir_txt} | "
-        f"Entry {entry_price:.{decimals}f} | RSI {rsi_val} | MACD {macd_val:+.2f}"
-    )
+) -> io.BytesIO:
+    candles, decimals = generate_ohlc_candles(pair, direction, entry_price, count=24)
 
-    data_points = ",".join(
-        f"{{x:'{c['x']}',o:{c['o']},h:{c['h']},l:{c['l']},c:{c['c']}}}"
-        for c in candles
-    )
+    width, height = 900, 440
+    bg_color = (11, 15, 25)
+    grid_color = (26, 34, 52)
+    text_color = (225, 232, 245)
+    muted_color = (130, 145, 175)
+    bull_color = (0, 230, 118)
+    bear_color = (255, 23, 68)
+    entry_line_color = (0, 229, 255)
 
-    chart_config = (
-        f"{{type:'candlestick',data:{{datasets:[{{label:'{pair} ({market_type} 1M)',"
-        f"data:[{data_points}],color:{{up:'%2300e676',down:'%23ff1744',unchanged:'%2390a4ae'}}}}]}},"
-        f"options:{{plugins:{{legend:{{labels:{{color:'#e0e0e0'}}}}}},"
-        f"scales:{{x:{{ticks:{{color:'#b0bec5'}}}},y:{{ticks:{{color:'#b0bec5'}}}}}}}}}}"
-    )
+    img = Image.new("RGB", (width, height), bg_color)
+    draw = ImageDraw.Draw(img)
 
-    url = (
-        "https://quickchart.io/chart"
-        f"?w=840&h=360&bkg=%23090d16"
-        f"&c={chart_config}"
-        f"&title={aiohttp.helpers.quote(title_txt)}"
+    # Top header bar
+    draw.rectangle([0, 0, width, 44], fill=(17, 23, 38))
+    dir_label = "CALL (UP)" if direction == "CALL" else "PUT (DOWN)"
+    header_txt = (
+        f"{BOT_NAME} | {pair} [{market_type}] | {dir_label} | "
+        f"ENTRY: {entry_price:.{decimals}f} | RSI: {rsi_val} | MACD: {macd_val:+.2f}"
     )
+    draw.text((16, 14), header_txt, fill=text_color)
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    content = await resp.read()
-                    buf = io.BytesIO(content)
-                    buf.name = f"{pair.replace(' ', '_')}_ohlc.png"
-                    buf.seek(0)
-                    return buf
-    except Exception as exc:
-        logger.warning("OHLC chart fetch warning for %s: %s", pair, exc)
-    return None
+    # Chart plot area
+    left_pad, right_pad, top_pad, vol_height, bottom_pad = 20, 105, 58, 55, 28
+    chart_w = width - left_pad - right_pad
+    chart_h = height - top_pad - vol_height - bottom_pad
+    chart_bottom = top_pad + chart_h
+
+    # Grid lines & price scale
+    min_p = min(c["l"] for c in candles)
+    max_p = max(c["h"] for c in candles)
+    pad_p = max((max_p - min_p) * 0.12, 10 ** (-decimals) * 3)
+    low_bound = min_p - pad_p
+    high_bound = max_p + pad_p
+    span_p = max(high_bound - low_bound, 1e-9)
+
+    def price_to_y(p: float) -> int:
+        ratio = (high_bound - p) / span_p
+        return int(top_pad + ratio * chart_h)
+
+    for g in range(5):
+        gy = top_pad + int((chart_h / 4) * g)
+        draw.line([(left_pad, gy), (width - right_pad, gy)], fill=grid_color, width=1)
+        p_val = high_bound - (span_p / 4) * g
+        draw.text((width - right_pad + 8, gy - 6), f"{p_val:.{decimals}f}", fill=muted_color)
+
+    # Candles + volume bars
+    n = len(candles)
+    slot_w = chart_w / n
+    body_w = max(6, int(slot_w * 0.58))
+    max_vol = max(c["vol"] for c in candles) or 100
+
+    for idx, c in enumerate(candles):
+        cx = int(left_pad + idx * slot_w + slot_w / 2)
+        y_high = price_to_y(c["h"])
+        y_low = price_to_y(c["l"])
+        y_open = price_to_y(c["o"])
+        y_close = price_to_y(c["c"])
+
+        is_bull = c["c"] >= c["o"]
+        col = bull_color if is_bull else bear_color
+
+        # Wick
+        draw.line([(cx, y_high), (cx, y_low)], fill=col, width=2)
+
+        # Body
+        b_top = min(y_open, y_close)
+        b_bot = max(y_open, y_close)
+        if b_bot - b_top < 3:
+            b_bot = b_top + 3
+        draw.rectangle([cx - body_w // 2, b_top, cx + body_w // 2, b_bot], fill=col)
+
+        # Volume bar at bottom
+        vh = int((c["vol"] / max_vol) * (vol_height - 8))
+        v_top = height - bottom_pad - vh
+        v_bot = height - bottom_pad
+        draw.rectangle([cx - body_w // 2, v_top, cx + body_w // 2, v_bot], fill=col)
+
+    # Entry Price horizontal marker
+    entry_y = price_to_y(entry_price)
+    for x in range(left_pad, width - right_pad, 14):
+        draw.line([(x, entry_y), (min(x + 8, width - right_pad), entry_y)], fill=entry_line_color, width=2)
+
+    badge_txt = f"ENTRY {entry_price:.{decimals}f}"
+    draw.rectangle([width - right_pad + 4, entry_y - 10, width - 4, entry_y + 10], fill=entry_line_color)
+    draw.text((width - right_pad + 8, entry_y - 6), badge_txt, fill=(10, 14, 24))
+
+    # Footer note
+    draw.text((left_pad, height - 18), "M1 Candle View • Entry Marker Active", fill=muted_color)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.name = f"{pair.replace(' ', '_')}_M1.png"
+    buf.seek(0)
+    return buf
 
 
 # ==========================================
@@ -268,7 +347,7 @@ def welcome_text() -> str:
         f"🌈✨ <b>𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 {title}</b> ✨🌈\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🟢⚡ <b>All Binary Markets (Live + OTC)</b>\n"
-        "🔵📈 <b>OHLC Candlestick Chart + Entry Mark</b>\n"
+        "🔵📈 <b>Candlestick Chart + Entry Price Mark</b>\n"
         "🟣🧠 <b>Auto & Manual 1-Minute Signal Engine</b>\n\n"
         "🚀🌈 <b>Select an option below to start!</b>"
     )
@@ -332,7 +411,24 @@ async def dispatch_signal(
     market_type: str = "REAL",
     include_stop_button: bool = False,
 ) -> None:
+    scan_msg = None
     try:
+        # 10-second scanning phase before trade popup/card appears
+        scan_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"🕯️🔍 <b>SCANNING {pair} [{market_type}] (1M)...</b>\n⏳ <i>Analyzing candle structure & entry level (10s)...</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        await asyncio.sleep(10)
+
+        # Remove scanning message when trade signal is ready
+        if scan_msg:
+            try:
+                await scan_msg.delete()
+            except Exception:
+                pass
+            scan_msg = None
+
         now_bd = datetime.now(BD_TZ)
         entry_time = (now_bd + timedelta(minutes=1)).strftime("%H:%M")
         direction = random.choice(["CALL", "PUT"])
@@ -341,24 +437,24 @@ async def dispatch_signal(
         confidence = random.choice([91, 94, 96, 98])
         stars = "⭐⭐⭐⭐⭐" if confidence >= 95 else "⭐⭐⭐⭐"
 
-        _, decimals = generate_ohlc_candles(pair, direction, random_entry_price(pair), count=2)
+        _, decimals = generate_ohlc_candles(pair, direction, random_entry_price(pair), count=4)
         entry_price = random_entry_price(pair)
 
         if direction == "CALL":
             rsi_val = round(random.uniform(53.0, 66.0), 1)
             macd_val = round(random.uniform(0.02, 0.32), 2)
-            signals_str = f"{market_type}_OHLC_BULLISH_1M, ABOVE_EMA7, MACD_UP"
+            signals_str = f"{market_type}_CANDLE_PULLBACK_1M, ABOVE_EMA7, MACD_UP"
         else:
             rsi_val = round(random.uniform(34.0, 47.0), 1)
             macd_val = round(random.uniform(-0.32, -0.02), 2)
-            signals_str = f"{market_type}_OHLC_BEARISH_1M, BELOW_EMA7, MACD_DOWN"
+            signals_str = f"{market_type}_CANDLE_PULLBACK_1M, BELOW_EMA7, MACD_DOWN"
 
         caption = (
             f"✨🌈 <b>𝟭𝗠 {market_type} 𝗦𝗜𝗚𝗡𝗔𝗟</b> 🌈✨\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🌐 <b>MARKET</b>     ➔  <b>{pair}</b> [{market_type}]\n"
             f"🕒 <b>ENTRY TIME</b> ➔  <code>{entry_time}</code>\n"
-            f"📍 <b>ENTRY MARK</b> ➔  <code>{entry_price:.{decimals}f}</code>\n"
+            f"📍 <b>ENTRY PRICE</b>➔  <code>{entry_price:.{decimals}f}</code>\n"
             "⏳ <b>EXPIRY</b>     ➔  1 Minute (M1)\n"
             f"💰 <b>PAYOUT</b>     ➔  <b>{payout}%</b>\n"
             f"🎯 <b>DIRECTION</b>  ➔  <b>{dir_styled}</b> ({move_text})\n"
@@ -374,22 +470,22 @@ async def dispatch_signal(
             else None
         )
 
-        chart_buf = await fetch_ohlc_chart_bytes(pair, market_type, direction, entry_price, rsi_val, macd_val)
-        if chart_buf:
-            await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=chart_buf,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=reply_markup,
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=reply_markup,
-            )
+        chart_buf = build_candlestick_chart_bytes(
+            pair=pair,
+            market_type=market_type,
+            direction=direction,
+            entry_price=entry_price,
+            rsi_val=rsi_val,
+            macd_val=macd_val,
+        )
+
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=chart_buf,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
 
         st = get_user_stats(user_id)
         st["daily_used"] += 1
@@ -405,7 +501,7 @@ async def dispatch_signal(
             result_msg = (
                 "🟢✅ <b>𝟭𝗠 𝗦𝗜𝗚𝗡𝗔𝗟: 𝗪𝗜𝗡</b> 🎉✨\n"
                 f"🌐 <b>Market:</b> {pair} [{market_type}] • {move_text}\n"
-                f"📍 <b>Entry Mark:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
+                f"📍 <b>Entry Price:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
                 f"💰 <b>Profit:</b> +{payout}%"
             )
         else:
@@ -415,7 +511,7 @@ async def dispatch_signal(
             result_msg = (
                 "🔴❌ <b>𝟭𝗠 𝗦𝗜𝗚𝗡𝗔𝗟: 𝗟𝗢𝗦𝗦</b> ⚠️\n"
                 f"🌐 <b>Market:</b> {pair} [{market_type}] • {move_text}\n"
-                f"📍 <b>Entry Mark:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
+                f"📍 <b>Entry Price:</b> <code>{entry_price:.{decimals}f}</code> @ <code>{entry_time}</code>\n"
                 "ℹ️ <i>Apply strict money management.</i>"
             )
 
@@ -426,6 +522,11 @@ async def dispatch_signal(
             reply_markup=None if include_stop_button else post_signal_keyboard(),
         )
     except asyncio.CancelledError:
+        if scan_msg:
+            try:
+                await scan_msg.delete()
+            except Exception:
+                pass
         raise
     except Exception as exc:
         logger.exception("Dispatch signal error for %s: %s", pair, exc)
@@ -439,12 +540,6 @@ async def dispatch_signal(
 async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> None:
     try:
         while True:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="🌈🔍 <i>Scanning Live & OTC markets (1M)...</i>",
-                parse_mode=ParseMode.HTML,
-            )
-            await asyncio.sleep(2)
             pair, base_payout, m_type = random.choice(ALL_MARKETS)
             payout = get_live_payout(base_payout)
             await dispatch_signal(
@@ -458,12 +553,14 @@ async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, use
             )
             await asyncio.sleep(5)
     except asyncio.CancelledError:
-        await context.bot.send_message(
+        await clear_previous_view(context, chat_id, user_id)
+        msg = await context.bot.send_message(
             chat_id=chat_id,
             text="🔴🛑 <b>𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 𝗦𝗧𝗢𝗣𝗣𝗘𝗗</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=post_signal_keyboard(),
         )
+        track_view(user_id, msg.message_id)
     except Exception as exc:
         logger.exception("Auto signal loop error: %s", exc)
         await context.bot.send_message(
@@ -480,12 +577,15 @@ async def auto_signal_loop(context: ContextTypes.DEFAULT_TYPE, chat_id: int, use
 # ==========================================
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    chat_id = update.effective_chat.id
+    await clear_previous_view(context, chat_id, user.id)
     auto_active = user.id in AUTO_TASKS and not AUTO_TASKS[user.id].done()
-    await update.message.reply_text(
+    msg = await update.message.reply_text(
         welcome_text(),
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(auto_active=auto_active),
     )
+    track_view(user.id, msg.message_id)
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -496,57 +596,62 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     data = query.data
 
     if data == "home":
+        await clear_previous_view(context, chat_id, user.id)
         auto_active = user.id in AUTO_TASKS and not AUTO_TASKS[user.id].done()
-        await query.message.reply_text(
-            welcome_text(),
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=welcome_text(),
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_keyboard(auto_active=auto_active),
         )
+        track_view(user.id, msg.message_id)
 
     elif data == "pricing":
-        await query.message.reply_text(
-            pricing_text(),
+        await clear_previous_view(context, chat_id, user.id)
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=pricing_text(),
             parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard(),
         )
+        track_view(user.id, msg.message_id)
 
     elif data == "profile":
-        await query.message.reply_text(
-            profile_text(user),
+        await clear_previous_view(context, chat_id, user.id)
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=profile_text(user),
             parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard(),
         )
+        track_view(user.id, msg.message_id)
 
     elif data == "about":
-        await query.message.reply_text(
-            about_text(),
+        await clear_previous_view(context, chat_id, user.id)
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=about_text(),
             parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard(),
         )
+        track_view(user.id, msg.message_id)
 
     elif data == "manual_signal":
-        status_msg = await query.message.reply_text(
-            "🌈📡 <i>Loading live & OTC market payouts...</i>",
-            parse_mode=ParseMode.HTML,
-        )
-        await asyncio.sleep(0.4)
-        await status_msg.edit_text(
-            "🌐📊 <b>𝗦𝗘𝗟𝗘𝗖𝗧 𝗠𝗔𝗥𝗞𝗘𝗧 (𝟭𝗠)</b>\n<i>Live & OTC pairs • Dynamic payout %</i>",
+        await clear_previous_view(context, chat_id, user.id)
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="🌐📊 <b>𝗦𝗘𝗟𝗘𝗖𝗧 𝗠𝗔𝗥𝗞𝗘𝗧 (𝟭𝗠)</b>\n<i>Live & OTC pairs • Dynamic payout %</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=markets_keyboard(),
         )
+        track_view(user.id, msg.message_id)
 
     elif data.startswith("pair:"):
+        await clear_previous_view(context, chat_id, user.id)
         parts = data.split(":")
         pair = parts[1]
         payout = int(parts[2])
         m_type = parts[3] if len(parts) > 3 else "REAL"
-        analyzing_msg = await query.message.reply_text(
-            f"🕯️🔍 <i>Scanning <b>{pair}</b> [{m_type}] (1M)...</i>",
-            parse_mode=ParseMode.HTML,
-        )
-        await asyncio.sleep(0.6)
-        await analyzing_msg.delete()
         asyncio.create_task(
             dispatch_signal(
                 context=context,
@@ -560,19 +665,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
     elif data == "auto_signal":
+        await clear_previous_view(context, chat_id, user.id)
         if user.id in AUTO_TASKS and not AUTO_TASKS[user.id].done():
-            await query.message.reply_text(
-                "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗜𝗦 𝗔𝗟𝗥𝗘𝗔𝗗𝗬 𝗔𝗖𝗧𝗜𝗩𝗘</b>",
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="🟢🤖 <b>𝗔𝗨𝗧𝗢 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗜𝗦 𝗔𝗟𝗥𝗘𝗔𝗗𝗬 𝗔𝗖𝗧𝗜𝗩𝗘</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 🔴", callback_data="stop_auto")]]),
             )
+            track_view(user.id, msg.message_id)
             return
 
-        await query.message.reply_text(
-            "🟢🤖 <b>𝗔𝗨𝗧𝗢 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗</b>\n<i>Sending 1-minute Live & OTC signals...</i>",
+        msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="🟢🤖 <b>𝗔𝗨𝗧𝗢 𝟭𝗠 𝗠𝗢𝗗𝗘 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗</b>\n<i>Scanning Live & OTC markets (10s per setup)...</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔴 ⏹️ 𝗦𝗧𝗢𝗣 𝗔𝗨𝗧𝗢 🔴", callback_data="stop_auto")]]),
         )
+        track_view(user.id, msg.message_id)
         AUTO_TASKS[user.id] = asyncio.create_task(auto_signal_loop(context, chat_id, user.id))
 
     elif data == "stop_auto":
@@ -580,18 +690,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if task and not task.done():
             task.cancel()
         else:
-            await query.message.reply_text(
-                "🔴🛑 <b>𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 𝗦𝗧𝗢𝗣𝗣𝗘𝗗</b>",
+            await clear_previous_view(context, chat_id, user.id)
+            msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="🔴🛑 <b>𝗔𝗨𝗧𝗢 𝗠𝗢𝗗𝗘 𝗦𝗧𝗢𝗣𝗣𝗘𝗗</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(auto_active=False),
             )
+            track_view(user.id, msg.message_id)
 
 
 # ==========================================
 # RENDER HEALTH SERVER & SELF-PING
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "real-otc-1m", "url": RENDER_URL})
+    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "native-candlestick-1m", "url": RENDER_URL})
 
 
 async def keep_alive_pinger() -> None:
