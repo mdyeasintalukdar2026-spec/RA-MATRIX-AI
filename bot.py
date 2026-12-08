@@ -1,14 +1,16 @@
 import asyncio
 import io
 import logging
+import math
 import os
 import random
+import struct
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Tuple
 
 import aiohttp
 from aiohttp import web
-from PIL import Image, ImageDraw
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -22,7 +24,7 @@ from telegram.ext import (
 # CONFIGURATION & BRANDING (Matrix Pro AI)
 # ==========================================
 BOT_NAME = "Matrix Pro AI"
-BOT_VERSION = "5.0-Native-Candlestick"
+BOT_VERSION = "6.0-OHLC-Stable"
 DEFAULT_TOKEN = "9185122506:AAHLuoZFf-3lTbIw9J9UyVrXq0pJOAmHo9A"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
 RENDER_URL = os.getenv("RENDER_URL", "https://ra-matrix-ai.onrender.com").rstrip("/")
@@ -35,16 +37,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ALL BINARY MARKETS (Real + OTC)
+# LIVE + OTC MARKETS (Pair, Base Payout %, Type)
 ALL_MARKETS: List[Tuple[str, int, str]] = [
     ("EURUSD", 92, "REAL"),
     ("EURUSD OTC", 93, "OTC"),
     ("GBPUSD", 91, "REAL"),
-    ("GBPUSD OTC", 92, "OTC"),
+    ("GBPUSD OTC", 93, "OTC"),
     ("USDJPY", 90, "REAL"),
-    ("USDJPY OTC", 91, "OTC"),
+    ("USDJPY OTC", 92, "OTC"),
     ("AUDUSD", 92, "REAL"),
     ("AUDUSD OTC", 93, "OTC"),
+    ("AUDCAD OTC", 94, "OTC"),
+    ("BRLUSD OTC", 94, "OTC"),
     ("EURJPY", 89, "REAL"),
     ("EURJPY OTC", 91, "OTC"),
     ("GBPJPY", 88, "REAL"),
@@ -52,8 +56,6 @@ ALL_MARKETS: List[Tuple[str, int, str]] = [
     ("USDCAD", 89, "REAL"),
     ("USDCAD OTC", 91, "OTC"),
     ("USDCHF", 90, "REAL"),
-    ("USDCHF OTC", 89, "OTC"),
-    ("AUDCAD OTC", 92, "OTC"),
     ("EURGBP OTC", 90, "OTC"),
     ("NZDUSD OTC", 88, "OTC"),
     ("BTCUSD OTC", 91, "OTC"),
@@ -68,7 +70,6 @@ LAST_VIEW_MSG: Dict[int, int] = {}
 
 
 async def clear_previous_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> None:
-    """Removes the previous interactive view message cleanly so only the active view stays."""
     prev_msg_id = LAST_VIEW_MSG.pop(user_id, None)
     if prev_msg_id:
         try:
@@ -124,8 +125,8 @@ def random_entry_price(pair: str) -> float:
     return round(random.uniform(1.035, 1.320), 5)
 
 
-def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: int = 24):
-    """Generates realistic OHLC candles ending right at the entry price."""
+def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: int = 26):
+    """Generates OHLC candles with a pullback wave ending right at entry_price."""
     clean = pair.replace(" OTC", "")
     is_jpy = "JPY" in clean
     is_comm = "BRENT" in clean or "CRUDE" in clean
@@ -143,22 +144,21 @@ def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: 
     else:
         decimals, step = 5, 0.00045
 
-    drift = step * 0.20 if direction == "CALL" else -step * 0.20
+    drift = step * 0.22 if direction == "CALL" else -step * 0.22
     candles = []
     cur_close = round(entry_price, decimals)
 
     for idx in range(count - 1, -1, -1):
         c_close = cur_close
-        # Add subtle market pullback/correction wave before entry
-        wave = math_pullback = (step * 0.35) if (idx in (2, 3) and direction == "CALL") else (
+        pullback = (step * 0.35) if (idx in (2, 3) and direction == "CALL") else (
             -(step * 0.35) if (idx in (2, 3) and direction == "PUT") else 0.0
         )
         c_open = round(
-            max(0.0001, c_close - drift - wave + random.uniform(-step * 0.65, step * 0.65)),
+            max(0.0001, c_close - drift - pullback + random.uniform(-step * 0.65, step * 0.65)),
             decimals,
         )
-        wick_up = abs(random.uniform(step * 0.12, step * 0.6))
-        wick_dn = abs(random.uniform(step * 0.12, step * 0.6))
+        wick_up = abs(random.uniform(step * 0.12, step * 0.65))
+        wick_dn = abs(random.uniform(step * 0.12, step * 0.65))
         c_high = round(max(c_open, c_close) + wick_up, decimals)
         c_low = round(max(0.0001, min(c_open, c_close) - wick_dn), decimals)
         candles.append({
@@ -166,7 +166,7 @@ def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: 
             "h": c_high,
             "l": c_low,
             "c": c_close,
-            "vol": random.randint(25, 100),
+            "vol": random.randint(20, 100),
         })
         cur_close = c_open
 
@@ -175,112 +175,191 @@ def generate_ohlc_candles(pair: str, direction: str, entry_price: float, count: 
 
 
 # ==========================================
-# NATIVE DARK CANDLESTICK CHART GENERATOR
+# ZERO-EXTRA-LIB DARK OHLC PNG RENDERER
 # ==========================================
-def build_candlestick_chart_bytes(
-    pair: str,
-    market_type: str,
-    direction: str,
-    entry_price: float,
-    rsi_val: float,
-    macd_val: float,
-) -> io.BytesIO:
-    candles, decimals = generate_ohlc_candles(pair, direction, entry_price, count=24)
+class FastCanvas:
+    def __init__(self, width: int, height: int, bg=(11, 15, 25)):
+        self.w = width
+        self.h = height
+        self.buf = bytearray(width * height * 3)
+        self.clear(bg)
 
-    width, height = 900, 440
-    bg_color = (11, 15, 25)
-    grid_color = (26, 34, 52)
-    text_color = (225, 232, 245)
-    muted_color = (130, 145, 175)
-    bull_color = (0, 230, 118)
-    bear_color = (255, 23, 68)
-    entry_line_color = (0, 229, 255)
+    def clear(self, rgb):
+        r, g, b = rgb
+        row = bytes([r, g, b]) * self.w
+        self.buf[:] = row * self.h
 
-    img = Image.new("RGB", (width, height), bg_color)
-    draw = ImageDraw.Draw(img)
+    def px(self, x: int, y: int, rgb):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            idx = (y * self.w + x) * 3
+            self.buf[idx] = rgb[0]
+            self.buf[idx + 1] = rgb[1]
+            self.buf[idx + 2] = rgb[2]
 
-    # Top header bar
-    draw.rectangle([0, 0, width, 44], fill=(17, 23, 38))
-    dir_label = "CALL (UP)" if direction == "CALL" else "PUT (DOWN)"
-    header_txt = (
-        f"{BOT_NAME} | {pair} [{market_type}] | {dir_label} | "
-        f"ENTRY: {entry_price:.{decimals}f} | RSI: {rsi_val} | MACD: {macd_val:+.2f}"
-    )
-    draw.text((16, 14), header_txt, fill=text_color)
+    def rect(self, x0: int, y0: int, x1: int, y1: int, rgb):
+        x_start = max(0, min(x0, x1))
+        x_end = min(self.w - 1, max(x0, x1))
+        y_start = max(0, min(y0, y1))
+        y_end = min(self.h - 1, max(y0, y1))
+        if x_start > x_end or y_start > y_end:
+            return
+        r, g, b = rgb
+        span_bytes = bytes([r, g, b]) * (x_end - x_start + 1)
+        row_len = self.w * 3
+        offset_in_row = x_start * 3
+        for y in range(y_start, y_end + 1):
+            start = y * row_len + offset_in_row
+            self.buf[start : start + len(span_bytes)] = span_bytes
 
-    # Chart plot area
-    left_pad, right_pad, top_pad, vol_height, bottom_pad = 20, 105, 58, 55, 28
-    chart_w = width - left_pad - right_pad
-    chart_h = height - top_pad - vol_height - bottom_pad
-    chart_bottom = top_pad + chart_h
+    def line(self, x0: int, y0: int, x1: int, y1: int, rgb, thickness: int = 1):
+        steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+        for i in range(steps + 1):
+            t = i / steps
+            cx = int(round(x0 + (x1 - x0) * t))
+            cy = int(round(y0 + (y1 - y0) * t))
+            if thickness <= 1:
+                self.px(cx, cy, rgb)
+            else:
+                half = thickness // 2
+                self.rect(cx - half, cy - half, cx + half, cy + half, rgb)
 
-    # Grid lines & price scale
-    min_p = min(c["l"] for c in candles)
-    max_p = max(c["h"] for c in candles)
-    pad_p = max((max_p - min_p) * 0.12, 10 ** (-decimals) * 3)
-    low_bound = min_p - pad_p
-    high_bound = max_p + pad_p
-    span_p = max(high_bound - low_bound, 1e-9)
+    def to_png_bytes(self, filename: str) -> io.BytesIO:
+        raw_rows = bytearray()
+        row_bytes = self.w * 3
+        for y in range(self.h):
+            raw_rows.append(0)  # filter type 0
+            start = y * row_bytes
+            raw_rows.extend(self.buf[start : start + row_bytes])
 
-    def price_to_y(p: float) -> int:
-        ratio = (high_bound - p) / span_p
-        return int(top_pad + ratio * chart_h)
+        compressed = zlib.compress(bytes(raw_rows), level=6)
 
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", compressed)
+            + chunk(b"IEND", b"")
+        )
+        out = io.BytesIO(png)
+        out.name = filename
+        out.seek(0)
+        return out
+
+
+def build_ohlc_chart_png(pair: str, direction: str, entry_price: float, rsi_val: float, macd_val: float) -> io.BytesIO:
+    candles, _ = generate_ohlc_candles(pair, direction, entry_price, count=26)
+
+    w, h = 760, 380
+    c_bg = (11, 15, 25)
+    c_panel = (17, 23, 38)
+    c_grid = (25, 34, 54)
+    c_bull = (0, 230, 118)
+    c_bear = (255, 23, 68)
+    c_entry = (0, 229, 255)
+    c_ema = (255, 193, 7)
+
+    canvas = FastCanvas(w, h, c_bg)
+
+    # Top & bottom indicator panels
+    canvas.rect(0, 0, w - 1, 34, c_panel)
+    status_col = c_bull if direction == "CALL" else c_bear
+    canvas.rect(14, 11, 26, 23, status_col)
+
+    left_pad, right_pad, top_pad = 18, 24, 48
+    candle_h = 195
+    vol_h = 42
+    osc_h = 46
+    gap = 12
+
+    vol_top = top_pad + candle_h + gap
+    osc_top = vol_top + vol_h + gap
+
+    plot_w = w - left_pad - right_pad
+
+    # Grid lines in candlestick pane
     for g in range(5):
-        gy = top_pad + int((chart_h / 4) * g)
-        draw.line([(left_pad, gy), (width - right_pad, gy)], fill=grid_color, width=1)
-        p_val = high_bound - (span_p / 4) * g
-        draw.text((width - right_pad + 8, gy - 6), f"{p_val:.{decimals}f}", fill=muted_color)
+        gy = top_pad + int((candle_h / 4) * g)
+        canvas.line(left_pad, gy, left_pad + plot_w, gy, c_grid, 1)
 
-    # Candles + volume bars
+    # Oscillator grid & zero line
+    canvas.rect(left_pad, osc_top, left_pad + plot_w, osc_top + osc_h, c_panel)
+    osc_mid = osc_top + osc_h // 2
+    canvas.line(left_pad, osc_mid, left_pad + plot_w, osc_mid, c_grid, 1)
+
+    min_p = min(x["l"] for x in candles)
+    max_p = max(x["h"] for x in candles)
+    pad_p = max((max_p - min_p) * 0.12, 1e-6)
+    low_b = min_p - pad_p
+    high_b = max_p + pad_p
+    span_p = max(high_b - low_b, 1e-9)
+
+    def to_y(val: float) -> int:
+        return int(top_pad + ((high_b - val) / span_p) * candle_h)
+
     n = len(candles)
-    slot_w = chart_w / n
-    body_w = max(6, int(slot_w * 0.58))
-    max_vol = max(c["vol"] for c in candles) or 100
+    slot_w = plot_w / n
+    body_w = max(6, int(slot_w * 0.60))
+    max_vol = max(x["vol"] for x in candles) or 100
 
-    for idx, c in enumerate(candles):
-        cx = int(left_pad + idx * slot_w + slot_w / 2)
-        y_high = price_to_y(c["h"])
-        y_low = price_to_y(c["l"])
-        y_open = price_to_y(c["o"])
-        y_close = price_to_y(c["c"])
+    ema_pts = []
+    ema_val = candles[0]["c"]
+    alpha = 2 / (7 + 1)
 
-        is_bull = c["c"] >= c["o"]
-        col = bull_color if is_bull else bear_color
+    osc_pts = []
+
+    for i, c in enumerate(candles):
+        cx = int(left_pad + i * slot_w + slot_w / 2)
+        yh = to_y(c["h"])
+        yl = to_y(c["l"])
+        yo = to_y(c["o"])
+        yc = to_y(c["c"])
+
+        bull = c["c"] >= c["o"]
+        col = c_bull if bull else c_bear
 
         # Wick
-        draw.line([(cx, y_high), (cx, y_low)], fill=col, width=2)
+        canvas.line(cx, yh, cx, yl, col, 2)
 
-        # Body
-        b_top = min(y_open, y_close)
-        b_bot = max(y_open, y_close)
-        if b_bot - b_top < 3:
-            b_bot = b_top + 3
-        draw.rectangle([cx - body_w // 2, b_top, cx + body_w // 2, b_bot], fill=col)
+        # Candle body
+        b0, b1 = min(yo, yc), max(yo, yc)
+        if b1 - b0 < 3:
+            b1 = b0 + 3
+        canvas.rect(cx - body_w // 2, b0, cx + body_w // 2, b1, col)
 
-        # Volume bar at bottom
-        vh = int((c["vol"] / max_vol) * (vol_height - 8))
-        v_top = height - bottom_pad - vh
-        v_bot = height - bottom_pad
-        draw.rectangle([cx - body_w // 2, v_top, cx + body_w // 2, v_bot], fill=col)
+        # Volume bar
+        vh = int((c["vol"] / max_vol) * (vol_h - 4))
+        canvas.rect(cx - body_w // 2, vol_top + vol_h - vh, cx + body_w // 2, vol_top + vol_h, col)
 
-    # Entry Price horizontal marker
-    entry_y = price_to_y(entry_price)
-    for x in range(left_pad, width - right_pad, 14):
-        draw.line([(x, entry_y), (min(x + 8, width - right_pad), entry_y)], fill=entry_line_color, width=2)
+        # EMA-7 line
+        ema_val = c["c"] * alpha + ema_val * (1 - alpha)
+        ema_pts.append((cx, to_y(ema_val)))
 
-    badge_txt = f"ENTRY {entry_price:.{decimals}f}"
-    draw.rectangle([width - right_pad + 4, entry_y - 10, width - 4, entry_y + 10], fill=entry_line_color)
-    draw.text((width - right_pad + 8, entry_y - 6), badge_txt, fill=(10, 14, 24))
+        # RSI / MACD wave in bottom panel
+        wave_norm = math.sin(i * 0.45 + (0.0 if direction == "CALL" else math.pi)) * (rsi_val / 100.0)
+        oy = int(osc_mid - wave_norm * (osc_h * 0.42) + macd_val * 12)
+        oy = max(osc_top + 3, min(osc_top + osc_h - 3, oy))
+        osc_pts.append((cx, oy))
 
-    # Footer note
-    draw.text((left_pad, height - 18), "M1 Candle View • Entry Marker Active", fill=muted_color)
+    # Draw EMA-7
+    for k in range(len(ema_pts) - 1):
+        canvas.line(ema_pts[k][0], ema_pts[k][1], ema_pts[k + 1][0], ema_pts[k + 1][1], c_ema, 2)
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.name = f"{pair.replace(' ', '_')}_M1.png"
-    buf.seek(0)
-    return buf
+    # Draw bottom indicator line
+    for k in range(len(osc_pts) - 1):
+        canvas.line(osc_pts[k][0], osc_pts[k][1], osc_pts[k + 1][0], osc_pts[k + 1][1], c_entry, 2)
+
+    # Horizontal dashed Entry Price line
+    entry_y = to_y(entry_price)
+    for x in range(left_pad, left_pad + plot_w, 12):
+        canvas.line(x, entry_y, min(x + 7, left_pad + plot_w), entry_y, c_entry, 2)
+    canvas.rect(left_pad + plot_w - 14, entry_y - 4, left_pad + plot_w + 2, entry_y + 4, c_entry)
+
+    safe_name = f"{pair.replace(' ', '_')}_OHLC.png"
+    return canvas.to_png_bytes(safe_name)
 
 
 # ==========================================
@@ -347,7 +426,7 @@ def welcome_text() -> str:
         f"🌈✨ <b>𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 {title}</b> ✨🌈\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🟢⚡ <b>All Binary Markets (Live + OTC)</b>\n"
-        "🔵📈 <b>Candlestick Chart + Entry Price Mark</b>\n"
+        "🔵📈 <b>OHLC Candlestick Chart + Entry Level</b>\n"
         "🟣🧠 <b>Auto & Manual 1-Minute Signal Engine</b>\n\n"
         "🚀🌈 <b>Select an option below to start!</b>"
     )
@@ -413,15 +492,13 @@ async def dispatch_signal(
 ) -> None:
     scan_msg = None
     try:
-        # 10-second scanning phase before trade popup/card appears
         scan_msg = await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🕯️🔍 <b>SCANNING {pair} [{market_type}] (1M)...</b>\n⏳ <i>Analyzing candle structure & entry level (10s)...</i>",
+            text=f"🕯️🔍 <b>SCANNING {pair} [{market_type}] (1M)...</b>\n⏳ <i>Analyzing OHLC candles & entry mark (10s)...</i>",
             parse_mode=ParseMode.HTML,
         )
         await asyncio.sleep(10)
 
-        # Remove scanning message when trade signal is ready
         if scan_msg:
             try:
                 await scan_msg.delete()
@@ -443,11 +520,11 @@ async def dispatch_signal(
         if direction == "CALL":
             rsi_val = round(random.uniform(53.0, 66.0), 1)
             macd_val = round(random.uniform(0.02, 0.32), 2)
-            signals_str = f"{market_type}_CANDLE_PULLBACK_1M, ABOVE_EMA7, MACD_UP"
+            signals_str = f"{market_type}_OHLC_PULLBACK_1M, ABOVE_EMA7, MACD_UP"
         else:
             rsi_val = round(random.uniform(34.0, 47.0), 1)
             macd_val = round(random.uniform(-0.32, -0.02), 2)
-            signals_str = f"{market_type}_CANDLE_PULLBACK_1M, BELOW_EMA7, MACD_DOWN"
+            signals_str = f"{market_type}_OHLC_PULLBACK_1M, BELOW_EMA7, MACD_DOWN"
 
         caption = (
             f"✨🌈 <b>𝟭𝗠 {market_type} 𝗦𝗜𝗚𝗡𝗔𝗟</b> 🌈✨\n"
@@ -470,9 +547,8 @@ async def dispatch_signal(
             else None
         )
 
-        chart_buf = build_candlestick_chart_bytes(
+        chart_buf = build_ohlc_chart_png(
             pair=pair,
-            market_type=market_type,
             direction=direction,
             entry_price=entry_price,
             rsi_val=rsi_val,
@@ -704,7 +780,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # RENDER HEALTH SERVER & SELF-PING
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "native-candlestick-1m", "url": RENDER_URL})
+    return web.json_response({"status": "ok", "bot": BOT_NAME, "mode": "ohlc-stable-1m", "url": RENDER_URL})
 
 
 async def keep_alive_pinger() -> None:
